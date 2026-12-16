@@ -1,0 +1,4 @@
+/target
+*.xlsx
+*.csv
+azure-public-exposure.*

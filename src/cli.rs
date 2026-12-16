@@ -1,0 +1,61 @@
+//! Command-line argument definitions parsed via `clap`.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use clap::{Parser, ValueEnum};
+
+/// Output format for the public IP / FQDN exposure inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Table,
+    Json,
+    Csv,
+    #[value(alias = "xlsx")]
+    Excel,
+}
+
+/// Fast Azure tenant-wide inventory of public IP and FQDN exposure.
+#[derive(Debug, Parser)]
+#[command(version, about, long_about = None)]
+pub struct Args {
+    /// Target Azure Entra tenant ID (defaults to the active Azure CLI tenant)
+    #[arg(short = 't', long)]
+    pub tenant_id: Option<String>,
+
+    /// Restrict enumeration to specific subscription ID(s) (repeatable; defaults to all enabled subscriptions in the tenant)
+    #[arg(short = 's', long = "subscription")]
+    pub subscriptions: Vec<String>,
+
+    /// Maximum number of concurrent Azure API requests
+    #[arg(short = 'p', long, default_value = "64")]
+    pub concurrency: NonZeroUsize,
+
+    /// Maximum number of concurrent TLS:443 probes
+    #[arg(long, default_value = "256")]
+    pub tls_concurrency: NonZeroUsize,
+
+    /// Maximum DNS lookups per second for TLS probing (default 140 keeps A+AAAA under ~300 qps router caps)
+    #[arg(long, default_value = "140")]
+    pub dns_qps: NonZeroUsize,
+
+    /// Timeout in milliseconds for each TLS:443 connect + handshake
+    #[arg(long, default_value = "4000")]
+    pub tls_timeout_ms: u64,
+
+    /// Skip TLS:443 probing (enumerate Azure control-plane exposure only)
+    #[arg(long)]
+    pub skip_tls: bool,
+
+    /// Output format
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Table)]
+    pub output: OutputFormat,
+
+    /// Output file path (defaults to stdout for table/csv/json, or `azure-public-exposure.xlsx` for excel)
+    #[arg(short = 'f', long = "out-file", alias = "file", alias = "output-file")]
+    pub out_file: Option<PathBuf>,
+
+    /// Print verbose diagnostic progress to stderr
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+}
