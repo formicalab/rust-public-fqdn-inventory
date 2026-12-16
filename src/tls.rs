@@ -11,7 +11,8 @@
 //!   while still capturing the full returned X.509 chain on expired, self-signed, or mismatched certs.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,17 +22,25 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
-use x509_parser::prelude::{FromDer, X509Certificate, X509Name};
+use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Name};
 
-use crate::model::{ExposureRecord, TlsProbeResult};
+use crate::model::{EndpointKind, ExposureRecord, TlsProbeResult, normalize_fqdn};
 
-const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_MAX_RETRIES: usize = 3;
-const DNS_RETRY_BACKOFFS_MS: [u64; DNS_MAX_RETRIES] = [250, 750, 1500];
+const DNS_RETRY_BACKOFFS_MS: [u64; DNS_MAX_RETRIES] = [500, 1500, 3000];
+const DNS_RECOVERY_COOLDOWN: Duration = Duration::from_secs(3);
+const DNS_RECOVERY_QPS: usize = 40;
+const PUBLIC_DNS_SERVERS: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+];
+
+static DNS_TX_ID: AtomicU16 = AtomicU16::new(1);
 
 /// Configuration for parallel TLS:443 probing and DNS rate-limiting.
 #[derive(Debug, Clone, Copy)]
@@ -227,7 +236,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
 
         tasks.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-            let res = probe_one(&key, &pacer, provider, verifier, timeout).await;
+            let res = probe_one(&key, &pacer, provider, verifier, timeout, false).await;
             (key, res)
         });
     }
@@ -247,10 +256,58 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
         }
     }
 
-    let mut valid_count = 0usize;
-    let mut tcp_reachable_count = 0usize;
-    let mut cert_issue_count = 0usize;
-    let mut unreachable_count = 0usize;
+    // Quiet-window DNS recovery pass: if any targets returned `DNS Not Found` during the bulk
+    // wave (e.g. router DNS rate-limiter dropping multi-hop CNAME queries or Windows Dnscache
+    // negative caching), wait briefly and verify ONLY those targets directly over UDP against
+    // public recursive DNS (`1.1.1.1` / `8.8.8.8`, reading the authoritative RCODE), falling back
+    // to gentle OS-resolver retries if outbound UDP:53 is blocked.
+    let dns_failed_keys: Vec<ProbeKey> = results
+        .iter()
+        .filter(|(_, res)| res.status == "DNS Not Found")
+        .map(|(k, _)| k.clone())
+        .collect();
+    if !dns_failed_keys.is_empty() {
+        let failed_total = dns_failed_keys.len();
+        let recovery_qps = DNS_RECOVERY_QPS.min(cfg.dns_qps.max(1));
+        if cfg.verbose {
+            eprintln!(
+                "[tls] Waiting {}s then verifying {failed_total} unresolved DNS target(s) against public DNS at {recovery_qps} qps...",
+                DNS_RECOVERY_COOLDOWN.as_secs()
+            );
+        }
+        tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
+
+        let recovery_pacer = Arc::new(DnsPacer::new(recovery_qps));
+        let mut recovery_tasks = JoinSet::new();
+        for key in dns_failed_keys {
+            let sem = Arc::clone(&semaphore);
+            let pacer = Arc::clone(&recovery_pacer);
+            let provider = Arc::clone(&crypto_provider);
+            let verifier = Arc::clone(&webpki_verifier);
+            let timeout = cfg.timeout;
+            recovery_tasks.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore never closed");
+                let res = probe_one(&key, &pacer, provider, verifier, timeout, true).await;
+                (key, res)
+            });
+        }
+
+        let mut recovered = 0usize;
+        while let Some(joined) = recovery_tasks.join_next().await {
+            if let Ok((key, res)) = joined {
+                if res.status != "DNS Not Found" {
+                    recovered += 1;
+                }
+                results.insert(key, res);
+            }
+        }
+        let confirmed_nx = failed_total.saturating_sub(recovered);
+        if recovered > 0 || cfg.verbose {
+            eprintln!(
+                "DNS verification pass: recovered {recovered}, confirmed {confirmed_nx} genuine NXDOMAIN / non-public."
+            );
+        }
+    }
 
     for (rec, key_opt) in records.iter_mut().zip(record_keys) {
         let probe = match key_opt {
@@ -273,23 +330,203 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
                 ..Default::default()
             },
         };
+        rec.tls = Some(probe);
+    }
 
-        if probe.status == "Valid" {
+    // Second pass (zero extra DNS): for any IP-only endpoint whose TLS probe returned a
+    // certificate containing a valid public DNS SAN/CN, promote that FQDN and re-verify TLS
+    // directly against the already-known Public IP using the discovered FQDN as SNI.
+    let promoted = promote_ip_only_records_from_certs(
+        records,
+        &semaphore,
+        &pacer,
+        &crypto_provider,
+        &webpki_verifier,
+        cfg.timeout,
+    )
+    .await;
+
+    let mut valid_count = 0usize;
+    let mut tcp_reachable_count = 0usize;
+    let mut cert_issue_count = 0usize;
+    let mut unreachable_count = 0usize;
+    for rec in records.iter() {
+        let status = rec.tls.as_ref().map(|t| t.status.as_str()).unwrap_or("");
+        if status == "Valid" {
             valid_count += 1;
-        } else if probe.status == "TCP Reachable" {
+        } else if status == "TCP Reachable" {
             tcp_reachable_count += 1;
-        } else if probe.status.starts_with("Cert ") {
+        } else if status.starts_with("Cert ") {
             cert_issue_count += 1;
         } else {
             unreachable_count += 1;
         }
-        rec.tls = Some(probe);
     }
 
     eprintln!(
-        "Probed {unique_count} unique target(s) in {:.2}s (records: {valid_count} Valid TLS, {cert_issue_count} cert issues, {tcp_reachable_count} TCP Reachable non-443, {unreachable_count} unreachable/UDP/DNS failed).",
+        "Probed {unique_count} unique target(s) in {:.2}s (records: {valid_count} Valid TLS, {cert_issue_count} cert issues, {tcp_reachable_count} TCP Reachable non-443, {unreachable_count} unreachable/UDP/DNS failed; promoted {promoted} IP-only record(s) to FQDN via TLS cert).",
         started.elapsed().as_secs_f64()
     );
+}
+
+/// Promotes `PublicIpFallback` records to real FQDNs whenever the presented TLS certificate
+/// reveals a valid public DNS hostname in its SAN or Subject CN, and re-verifies TLS directly
+/// against the known Public IP with that FQDN as SNI (zero extra DNS lookups).
+async fn promote_ip_only_records_from_certs(
+    records: &mut [ExposureRecord],
+    semaphore: &Arc<Semaphore>,
+    pacer: &Arc<DnsPacer>,
+    crypto_provider: &Arc<CryptoProvider>,
+    webpki_verifier: &Arc<WebPkiServerVerifier>,
+    timeout: Duration,
+) -> usize {
+    let mut reverify_targets: HashSet<ProbeKey> = HashSet::new();
+    let mut candidates: Vec<(usize, String, Option<ProbeKey>, Vec<String>)> = Vec::new();
+
+    for (idx, rec) in records.iter().enumerate() {
+        if rec.endpoint_kind != EndpointKind::PublicIpFallback {
+            continue;
+        }
+        let Some(ref tls) = rec.tls else {
+            continue;
+        };
+        let Some((primary_fqdn, extra_sans)) = pick_primary_cert_fqdn(&tls.cert_dns_names) else {
+            continue;
+        };
+        let Some(ip) = rec
+            .public_ip
+            .as_deref()
+            .or(Some(rec.endpoint.as_str()))
+            .map(str::trim)
+            .filter(|s| s.parse::<IpAddr>().is_ok())
+        else {
+            continue;
+        };
+
+        let reverify_key = if !primary_fqdn.starts_with("*.")
+            && let ProbeMode::Tls(port) = select_probe_mode(rec.port.as_deref(), &rec.resource_type)
+        {
+            let k = ProbeKey {
+                connect_host: ip.to_owned(),
+                server_name: primary_fqdn.clone(),
+                mode: ProbeMode::Tls(port),
+            };
+            reverify_targets.insert(k.clone());
+            Some(k)
+        } else {
+            None
+        };
+
+        candidates.push((idx, primary_fqdn, reverify_key, extra_sans));
+    }
+
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let mut tasks = JoinSet::new();
+    for key in reverify_targets {
+        let sem = Arc::clone(semaphore);
+        let pacer = Arc::clone(pacer);
+        let provider = Arc::clone(crypto_provider);
+        let verifier = Arc::clone(webpki_verifier);
+        tasks.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore never closed");
+            let res = probe_one(&key, &pacer, provider, verifier, timeout, false).await;
+            (key, res)
+        });
+    }
+
+    let mut reverified: HashMap<ProbeKey, TlsProbeResult> = HashMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((key, res)) = joined {
+            reverified.insert(key, res);
+        }
+    }
+
+    let promoted = candidates.len();
+    for (idx, primary_fqdn, key_opt, extra_sans) in candidates {
+        let rec = &mut records[idx];
+        rec.endpoint = primary_fqdn.clone();
+        rec.endpoint_kind = EndpointKind::Fqdn;
+        rec.fqdn = Some(primary_fqdn);
+        rec.fqdn_source = Some("tls_cert_san".to_owned());
+
+        // Replace any stale `no_fqdn_found` marker in `details`, and note extra SANs if present.
+        let mut cleaned_details = rec
+            .details
+            .take()
+            .map(|d| {
+                d.split(", ")
+                    .filter(|part| *part != "no_fqdn_found")
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty());
+
+        if !extra_sans.is_empty() {
+            let san_note = format!("cert_alt_sans={}", extra_sans.join(";"));
+            cleaned_details = match cleaned_details {
+                Some(d) => Some(format!("{d}, {san_note}")),
+                None => Some(san_note),
+            };
+        }
+        rec.details = cleaned_details;
+
+        if let Some(key) = key_opt
+            && let Some(new_tls) = reverified.get(&key)
+        {
+            rec.tls = Some(new_tls.clone());
+        }
+    }
+
+    promoted
+}
+
+/// Picks the best public DNS hostname from the leaf certificate's extracted DNS names.
+/// Prefers concrete (non-wildcard) public hostnames over wildcards and ignores local/internal names.
+fn pick_primary_cert_fqdn(dns_names: &[String]) -> Option<(String, Vec<String>)> {
+    let valid: Vec<&str> = dns_names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_usable_public_cert_hostname(name))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+
+    let primary = *valid
+        .iter()
+        .find(|n| !n.starts_with("*."))
+        .or_else(|| valid.first())?;
+    let extras: Vec<String> = valid
+        .iter()
+        .copied()
+        .filter(|&n| n != primary)
+        .take(4)
+        .map(str::to_owned)
+        .collect();
+    Some((primary.to_owned(), extras))
+}
+
+fn is_usable_public_cert_hostname(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || !trimmed.contains('.')
+        || trimmed.contains(' ')
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower == "localhost"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".corp")
+        || lower == "*.azureedge.net"
+        || lower == "*.azurefd.net")
 }
 
 fn build_probe_key(rec: &ExposureRecord) -> Option<ProbeKey> {
@@ -402,9 +639,23 @@ async fn resolve_with_pacing_and_retry(
     host: &str,
     port: u16,
     pacer: &DnsPacer,
+    recovery_mode: bool,
 ) -> Result<Vec<SocketAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    // In recovery mode, first verify directly via UDP A-record query against public recursive DNS
+    // (`1.1.1.1`, `8.8.8.8`). This bypasses local router DNS caps and Windows Dnscache negative
+    // caching, and returns the exact RFC 1035 RCODE so only genuine NXDOMAIN stays `DNS Not Found`.
+    if recovery_mode {
+        match resolve_via_public_udp_dns(host, port, pacer).await {
+            PublicDnsOutcome::Resolved(addrs) => return Ok(addrs),
+            PublicDnsOutcome::AuthoritativeNotFound(msg) => return Err(msg),
+            PublicDnsOutcome::Unavailable => {
+                // Outbound UDP:53 blocked or truncated -> fall through to gentle OS-resolver retries.
+            }
+        }
     }
 
     let mut attempt = 0usize;
@@ -424,16 +675,17 @@ async fn resolve_with_pacing_and_retry(
                 ("DNS returned no addresses".to_owned(), true)
             }
             Ok(Err(err)) => {
-                // Windows WSAHOST_NOT_FOUND (11001) is usually NXDOMAIN, whereas 11002/timeout is transient.
                 let nx = err.raw_os_error() == Some(11001);
                 (err.to_string(), nx)
             }
             Err(_) => ("DNS lookup timed out".to_owned(), false),
         };
 
-        // Always retry at least once (protects against a dropped router DNS packet);
-        // retry up to DNS_MAX_RETRIES times for timeouts / transient resolver errors.
-        let max_retries = if is_nxdomain { 1 } else { DNS_MAX_RETRIES };
+        let max_retries = if is_nxdomain && !recovery_mode {
+            1
+        } else {
+            DNS_MAX_RETRIES
+        };
         if attempt >= max_retries {
             return Err(err_msg);
         }
@@ -442,12 +694,200 @@ async fn resolve_with_pacing_and_retry(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PublicDnsOutcome {
+    Resolved(Vec<SocketAddr>),
+    AuthoritativeNotFound(String),
+    Unavailable,
+}
+
+/// Performs a lightweight RFC 1035 UDP `A`-record lookup against `1.1.1.1:53` and `8.8.8.8:53`
+/// with retries on transient errors (`SERVFAIL`, `REFUSED`, or packet loss).
+async fn resolve_via_public_udp_dns(
+    host: &str,
+    port: u16,
+    pacer: &DnsPacer,
+) -> PublicDnsOutcome {
+    let mut saw_authoritative_nx = false;
+
+    for backoff_ms in [Some(DNS_RETRY_BACKOFFS_MS[0]), Some(DNS_RETRY_BACKOFFS_MS[1]), None] {
+        for &server in &PUBLIC_DNS_SERVERS {
+            pacer.acquire_slot().await;
+            let tx_id = DNS_TX_ID.fetch_add(1, Ordering::Relaxed);
+            let Some(query) = build_dns_a_query(tx_id, host) else {
+                return PublicDnsOutcome::AuthoritativeNotFound("Invalid DNS hostname".to_owned());
+            };
+
+            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+                return PublicDnsOutcome::Unavailable;
+            };
+            if sock.send_to(&query, server).await.is_err() {
+                continue;
+            }
+
+            let mut buf = [0u8; 1500];
+            let recv = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await;
+            let Ok(Ok((len, _))) = recv else {
+                continue;
+            };
+
+            match parse_dns_a_response(&buf[..len], tx_id) {
+                DnsPacketResult::Addresses(ips) if !ips.is_empty() => {
+                    return PublicDnsOutcome::Resolved(
+                        ips.into_iter()
+                            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
+                            .collect(),
+                    );
+                }
+                DnsPacketResult::NxDomain | DnsPacketResult::Addresses(_) => {
+                    // Authoritative NXDOMAIN (RCODE 3) or NOERROR with zero A records.
+                    saw_authoritative_nx = true;
+                    break;
+                }
+                DnsPacketResult::TransientError => {
+                    // SERVFAIL / REFUSED / truncated -> try the backup public resolver.
+                    continue;
+                }
+            }
+        }
+
+        if saw_authoritative_nx {
+            return PublicDnsOutcome::AuthoritativeNotFound(
+                "NXDOMAIN / no public A record (verified via public DNS)".to_owned(),
+            );
+        }
+        if let Some(ms) = backoff_ms {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
+    PublicDnsOutcome::Unavailable
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DnsPacketResult {
+    Addresses(Vec<Ipv4Addr>),
+    NxDomain,
+    TransientError,
+}
+
+/// Encodes a standard RFC 1035 recursive `IN A` query packet for `host`.
+fn build_dns_a_query(tx_id: u16, host: &str) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+
+    let mut pkt = Vec::with_capacity(trimmed.len() + 18);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // RD=1 (recursion desired)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR = 0
+
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // Root label terminator
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(pkt)
+}
+
+/// Parses an RFC 1035 DNS response, extracting all `IN A` IPv4 addresses or the response status.
+fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> DnsPacketResult {
+    if buf.len() < 12 {
+        return DnsPacketResult::TransientError;
+    }
+    let tx_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let is_response = (buf[2] & 0x80) != 0;
+    let is_truncated = (buf[2] & 0x02) != 0;
+    if tx_id != expected_tx_id || !is_response || is_truncated {
+        return DnsPacketResult::TransientError;
+    }
+
+    let rcode = buf[3] & 0x0F;
+    if rcode == 3 {
+        return DnsPacketResult::NxDomain;
+    }
+    if rcode != 0 {
+        return DnsPacketResult::TransientError;
+    }
+
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, offset) else {
+            return DnsPacketResult::TransientError;
+        };
+        offset = next + 4; // QTYPE (2) + QCLASS (2)
+        if offset > buf.len() {
+            return DnsPacketResult::TransientError;
+        }
+    }
+
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, offset) else {
+            return DnsPacketResult::TransientError;
+        };
+        if next + 10 > buf.len() {
+            return DnsPacketResult::TransientError;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlength = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlength;
+        if rdata_end > buf.len() {
+            return DnsPacketResult::TransientError;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            ips.push(Ipv4Addr::new(
+                buf[rdata_start],
+                buf[rdata_start + 1],
+                buf[rdata_start + 2],
+                buf[rdata_start + 3],
+            ));
+        }
+        offset = rdata_end;
+    }
+
+    DnsPacketResult::Addresses(ips)
+}
+
+fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while offset < buf.len() && steps < 128 {
+        steps += 1;
+        let len = buf[offset];
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        // Compression pointer (top two bits set: 0b11xxxxxx) consumes 2 bytes and terminates the name.
+        if (len & 0xC0) == 0xC0 {
+            return (offset + 2 <= buf.len()).then_some(offset + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        offset += 1 + (len as usize);
+    }
+    None
+}
+
 async fn probe_one(
     key: &ProbeKey,
     pacer: &DnsPacer,
     crypto_provider: Arc<CryptoProvider>,
     webpki_verifier: Arc<WebPkiServerVerifier>,
     timeout: Duration,
+    retry_nxdomain_fully: bool,
 ) -> TlsProbeResult {
     let target_port = match key.mode {
         ProbeMode::Tls(p) | ProbeMode::TcpReach(p) => p,
@@ -459,7 +899,14 @@ async fn probe_one(
         }
     };
 
-    let addrs = match resolve_with_pacing_and_retry(&key.connect_host, target_port, pacer).await {
+    let addrs = match resolve_with_pacing_and_retry(
+        &key.connect_host,
+        target_port,
+        pacer,
+        retry_nxdomain_fully,
+    )
+    .await
+    {
         Ok(addrs) => addrs,
         Err(err) => {
             return TlsProbeResult {
@@ -646,6 +1093,7 @@ fn build_cert_result(
     let mut leaf_issuer = None;
     let mut leaf_not_after = None;
     let mut leaf_days_to_expiry = None;
+    let mut leaf_dns_names = Vec::new();
     let mut chain_issuers = Vec::with_capacity(chain.certs.len());
     let mut chain_expirations = Vec::with_capacity(chain.certs.len());
     let mut min_not_after_ts: Option<i64> = None;
@@ -662,6 +1110,7 @@ fn build_cert_result(
                     leaf_issuer = Some(issuer.clone());
                     leaf_not_after = Some(not_after_str.clone());
                     leaf_days_to_expiry = Some((not_after_ts - now_unix) / 86_400);
+                    leaf_dns_names = extract_leaf_dns_names(&cert);
                 }
 
                 min_not_after_ts = Some(match min_not_after_ts {
@@ -692,7 +1141,38 @@ fn build_cert_result(
             .then(|| chain_expirations.join(" | ")),
         cert_chain_min_not_after: min_not_after_ts.map(format_unix_utc),
         resolved_ips: Vec::new(),
+        cert_dns_names: leaf_dns_names,
     }
+}
+
+/// Extracts normalized DNS hostnames from a leaf certificate's Subject CN (first) and SAN DNSName entries.
+fn extract_leaf_dns_names(cert: &X509Certificate<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(cn) = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|a| a.as_str().ok())
+        .and_then(normalize_fqdn)
+        && seen.insert(cn.clone())
+    {
+        names.push(cn);
+    }
+
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for general_name in &san_ext.value.general_names {
+            if let GeneralName::DNSName(dns) = general_name
+                && let Some(norm) = normalize_fqdn(dns)
+                && seen.insert(norm.clone())
+            {
+                names.push(norm);
+            }
+        }
+    }
+
+    names
 }
 
 fn format_tls_version(raw: &str) -> String {
@@ -845,5 +1325,52 @@ mod tests {
             ),
             ProbeMode::UdpOnly
         );
+    }
+
+    #[test]
+    fn picks_best_public_non_wildcard_fqdn_from_cert_sans() {
+        let names = vec![
+            "localhost".to_owned(),
+            "internal.corp.local".to_owned(),
+            "*.contoso.com".to_owned(),
+            "app.contoso.com".to_owned(),
+            "www.contoso.com".to_owned(),
+        ];
+        let (primary, extras) = pick_primary_cert_fqdn(&names).unwrap();
+        assert_eq!(primary, "app.contoso.com");
+        assert_eq!(extras, vec!["*.contoso.com", "www.contoso.com"]);
+
+        assert!(pick_primary_cert_fqdn(&["localhost".to_owned(), "host.local".to_owned()]).is_none());
+    }
+
+    #[test]
+    fn encodes_and_parses_rfc1035_dns_a_packets() {
+        let query = build_dns_a_query(0x1234, "app.contoso.com").unwrap();
+        assert_eq!(&query[0..2], &[0x12, 0x34]);
+
+        // Craft a valid response with a compressed pointer answer -> 198.51.100.42.
+        let mut resp = query.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[6] = 0x00;
+        resp[7] = 0x01; // ANCOUNT=1
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, // Name pointer to offset 12
+            0x00, 0x01, // TYPE = A
+            0x00, 0x01, // CLASS = IN
+            0x00, 0x00, 0x00, 0x3C, // TTL = 60
+            0x00, 0x04, // RDLENGTH = 4
+            198, 51, 100, 42,
+        ]);
+        assert_eq!(
+            parse_dns_a_response(&resp, 0x1234),
+            DnsPacketResult::Addresses(vec![Ipv4Addr::new(198, 51, 100, 42)])
+        );
+
+        // Craft an NXDOMAIN response (RCODE = 3).
+        let mut nx = query;
+        nx[2] = 0x81;
+        nx[3] = 0x83;
+        assert_eq!(parse_dns_a_response(&nx, 0x1234), DnsPacketResult::NxDomain);
     }
 }

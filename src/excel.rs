@@ -11,7 +11,7 @@ use std::path::Path;
 use rust_xlsxwriter::{Color, Format, FormatAlign, Table, TableColumn, TableStyle, Workbook};
 
 use crate::error::Result;
-use crate::model::{EndpointKind, ExposureCategory, ExposureRecord};
+use crate::model::{EndpointKind, ExposureRecord};
 
 /// Column headers and capped widths (in characters) for the main `Public Exposure` Excel Table.
 const COLUMNS: &[(&str, f64)] = &[
@@ -208,8 +208,10 @@ fn write_summary_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> R
         .set_num_format("#,##0")
         .set_align(FormatAlign::Right);
 
-    sheet.set_column_width(0, 34.0)?;
+    sheet.set_column_width(0, 48.0)?;
     sheet.set_column_width(1, 16.0)?;
+    sheet.set_column_width(2, 14.0)?;
+    sheet.set_column_width(3, 16.0)?;
 
     sheet.write_string_with_format(0, 0, "Azure Public Exposure Inventory — Summary", &fmt_title)?;
 
@@ -239,35 +241,33 @@ fn write_summary_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> R
         &fmt_count,
     )?;
 
-    // Section 2: By Exposure Category (fixed logical order: Front Door -> App Gateway -> Other PaaS -> Direct PIP)
-    let cat_start = 3 + overview_rows.len() as u32 + 3;
-    sheet.write_string_with_format(cat_start - 1, 0, "By Exposure Category", &fmt_section)?;
-    let ordered_categories = [
-        ExposureCategory::FrontDoor,
-        ExposureCategory::PublicApplicationGateway,
-        ExposureCategory::PaasPublicEndpoint,
-        ExposureCategory::DirectPublicIp,
-    ];
-    let cat_rows: Vec<(&str, usize)> = ordered_categories
-        .iter()
-        .map(|&cat| {
-            let count = records.iter().filter(|r| r.category == cat).count();
-            (cat.label(), count)
-        })
+    // Section 2: By Resource Type (sorted descending by FQDNs owned, then total records)
+    let rtype_start = 3 + overview_rows.len() as u32 + 3;
+    sheet.write_string_with_format(rtype_start - 1, 0, "By Resource Type", &fmt_section)?;
+    let mut by_rtype: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for r in records {
+        let entry = by_rtype
+            .entry(r.resource_type.to_ascii_lowercase())
+            .or_default();
+        match r.endpoint_kind {
+            EndpointKind::Fqdn => entry.0 += 1,
+            EndpointKind::PublicIpFallback => entry.1 += 1,
+        }
+    }
+    let mut rtype_rows: Vec<(String, usize, usize, usize)> = by_rtype
+        .into_iter()
+        .map(|(rtype, (fqdns, ips))| (rtype, fqdns, ips, fqdns + ips))
         .collect();
-    write_kv_table(
-        sheet,
-        cat_start,
-        "CategorySummaryTable",
-        "Category",
-        "Records",
-        &cat_rows,
-        &fmt_count,
-    )?;
+    rtype_rows.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    write_resource_type_table(sheet, rtype_start, &rtype_rows, &fmt_count)?;
 
-    // Section 3: By TLS Status
-    let tls_start = cat_start + cat_rows.len().max(1) as u32 + 3;
-    sheet.write_string_with_format(tls_start - 1, 0, "By TLS:443 Status", &fmt_section)?;
+    // Section 3: By TLS / Reachability Status
+    let tls_start = rtype_start + rtype_rows.len().max(1) as u32 + 3;
+    sheet.write_string_with_format(tls_start - 1, 0, "By TLS / Reachability Status", &fmt_section)?;
     let mut by_tls: BTreeMap<&str, usize> = BTreeMap::new();
     for r in records {
         let status = r.tls.as_ref().map(|t| t.status.as_str()).unwrap_or("Skipped");
@@ -285,6 +285,40 @@ fn write_summary_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> R
         &fmt_count,
     )?;
 
+    Ok(())
+}
+
+fn write_resource_type_table(
+    sheet: &mut rust_xlsxwriter::Worksheet,
+    header_row: u32,
+    rows: &[(String, usize, usize, usize)],
+    fmt_count: &Format,
+) -> Result<()> {
+    let headers = ["Resource Type", "FQDNs", "IP Only", "Total Records"];
+    for (col, h) in headers.iter().enumerate() {
+        sheet.write_string(header_row, col as u16, *h)?;
+    }
+
+    for (i, (rtype, fqdns, ips, total)) in rows.iter().enumerate() {
+        let r = header_row + 1 + i as u32;
+        sheet.write_string(r, 0, rtype)?;
+        sheet.write_number_with_format(r, 1, *fqdns as f64, fmt_count)?;
+        sheet.write_number_with_format(r, 2, *ips as f64, fmt_count)?;
+        sheet.write_number_with_format(r, 3, *total as f64, fmt_count)?;
+    }
+
+    let last_row = header_row + rows.len().max(1) as u32;
+    let table_cols: Vec<TableColumn> = headers
+        .iter()
+        .map(|h| TableColumn::new().set_header(*h))
+        .collect();
+    let table = Table::new()
+        .set_name("ResourceTypeSummaryTable")
+        .set_style(TableStyle::Medium2)
+        .set_header_row(true)
+        .set_autofilter(true)
+        .set_columns(&table_cols);
+    sheet.add_table(header_row, 0, last_row, 3, &table)?;
     Ok(())
 }
 
@@ -321,7 +355,7 @@ fn write_kv_table(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TlsProbeResult;
+    use crate::model::{ExposureCategory, TlsProbeResult};
 
     #[test]
     fn writes_valid_excel_workbook_with_tables() {
@@ -358,6 +392,7 @@ mod tests {
                 cert_chain_expirations: Some("2027-06-01T00:00:00Z | 2038-01-15T12:00:00Z".to_owned()),
                 cert_chain_min_not_after: Some("2027-06-01T00:00:00Z".to_owned()),
                 resolved_ips: Vec::new(),
+                cert_dns_names: Vec::new(),
             }),
         };
 

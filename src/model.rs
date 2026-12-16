@@ -75,6 +75,10 @@ pub struct TlsProbeResult {
     /// custom domains routed through third-party NVA firewall Public IPs).
     #[serde(skip)]
     pub resolved_ips: Vec<String>,
+    /// Internal list of DNS hostnames extracted from the leaf certificate's SAN / Subject CN
+    /// (used to promote `No FQDN (IP Only)` endpoints to real FQDNs).
+    #[serde(skip)]
+    pub cert_dns_names: Vec<String>,
 }
 
 /// A single internet-facing FQDN (or fallback Public IP) discovered in the Azure tenant.

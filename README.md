@@ -46,6 +46,8 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
   • Other non-443 TCP ports (SQL 1433, PostgreSQL 5432, MySQL 3306, SSH, etc.):
     fast TCP connect probe on the actual exposed port (TLS skipped)
   • UDP-only endpoints: marked Not Applicable (UDP Only) with zero timeout delay
+  • Promotes IP-only endpoints whose TLS certificate reveals a public DNS SAN/CN
+    (`fqdn_source = tls_cert_san`) and re-verifies TLS using that FQDN as SNI
   • Excludes Public IPs & custom domains routed through third-party NVA firewalls that do not
     reply (while keeping open default PaaS hostnames like *.azurewebsites.net)
        │
@@ -58,7 +60,7 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
 - **Windows-friendly native TLS & static CRT**: ARM/ARG REST calls use `reqwest` with Windows `native-tls`, and TLS:443 probing uses `tokio-rustls` + `ring` + `webpki-roots` + `x509-parser` (no CMake/NASM/AWS-LC C build required).
 - **Zero redundant CLI auth calls**: [`TokenProvider`](./src/auth.rs) caches the ARM bearer token in memory behind a `RwLock` and refreshes it 5 minutes before expiry.
 - **Throttling resilience**: [`ArmClient`](./src/azure/mod.rs) honors `429`/`408`/`5xx`, `Retry-After`, and Azure Resource Graph's `x-ms-user-quota-resets-after` (`HH:MM:SS`) header with jittered exponential backoff.
-- **Router-safe DNS pacing**: [`DnsPacer`](./src/tls.rs) defaults to `140` lookups/sec (keeping dual-stack `A`+`AAAA` lookups under ~300 qps router limits) and retries failed lookups automatically (`1` retry on NXDOMAIN to catch dropped UDP packets, `3` retries on timeouts/transient errors).
+- **Router-safe DNS pacing & direct public-DNS recovery**: [`DnsPacer`](./src/tls.rs) defaults to `75` lookups/sec (~150 `A`+`AAAA` qps, leaving generous headroom under ~300 qps router limits even for multi-hop Azure CNAME chains). Any target that returns `DNS Not Found` during the bulk wave automatically enters a quiet-window recovery pass that verifies it directly via UDP `A`-record queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`, bypassing OS negative caches and local router DNS caps to confirm authoritative `NXDOMAIN`), with automatic fallback to gentle OS-resolver retries if outbound UDP:53 is blocked.
 
 ---
 
@@ -132,7 +134,7 @@ Output rows are sorted case-insensitively by **Subscription → Resource Group �
 
 When exporting to **Excel (`.xlsx`)**, the workbook contains two sheets:
 - **`Public Exposure`**: A native Excel Table (`PublicExposureTable`) with AutoFilter dropdowns on all 22 columns, frozen first header row, and color-coded `TLS Status` & `Days to Expiry` cells.
-- **`Summary`**: Executive overview tables (Totals, **By Exposure Category** ordered as `Azure Front Door` → `Public App Gateway` → `Other PaaS Public Endpoint` → `Direct Public IP`, and **By TLS:443 Status**).
+- **`Summary`**: Executive overview tables (Totals, **By Resource Type** showing `FQDNs`, `IP Only`, and `Total Records` sorted descending by FQDNs owned, and **By TLS / Reachability Status**).
 
 Existing output files at `-f` / `--out-file` are overwritten; a preflight check runs before scanning to fail fast if the parent folder is missing or the file is locked (e.g. open in Excel).
 
@@ -149,7 +151,7 @@ In Excel (`.xlsx`), CSV, and JSON output, every discovered record includes:
 | `fqdn` | Resolved FQDN (populated whenever resolvable) |
 | `public_ip` | Associated Public IP (populated for Direct PIP, App Gateway, APIM, ACI) |
 | `port` | Exposed protocol and port(s) in consistent uppercase `PROTO:PORT` format (e.g. `TCP:443`, `TCP:443, TCP:444`, `TCP:6380`, `TCP:5432`, `TCP:1433`, `TCP:4000-4100`, `UDP:500, UDP:4500`, `ANY:*`) |
-| `fqdn_source` | Origin of the FQDN (e.g. `front_door_custom_domain`, `appgw_listener`, `azure_dns_a`, `pip_dns_settings`, or `No FQDN (IP Only)` when no FQDN could be resolved from any Azure source) |
+| `fqdn_source` | Origin of the FQDN (e.g. `front_door_custom_domain`, `appgw_listener`, `azure_dns_a`, `pip_dns_settings`, `tls_cert_san` when discovered from the presented TLS certificate on an IP-only endpoint, or `No FQDN (IP Only)` when no FQDN could be resolved anywhere) |
 | `tls_status` | Single human-readable TLS & certificate verification summary (see table below) |
 | `tls_version` | Negotiated TLS protocol version (`TLS 1.3`, `TLS 1.2`) |
 | `tls_details` | Short technical explanation when `tls_status` is not `Valid` |
@@ -210,7 +212,7 @@ Options:
   -s, --subscription <SUBSCRIPTIONS>      Restrict to specific subscription ID(s) (repeatable)
   -p, --concurrency <CONCURRENCY>         Max concurrent Azure API requests [default: 64]
       --tls-concurrency <TLS_CONCURRENCY> Max concurrent TLS:443 probes [default: 256]
-      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS probing [default: 140]
+      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS probing [default: 75]
       --tls-timeout-ms <TLS_TIMEOUT_MS>   Per-endpoint TLS:443 timeout in ms [default: 4000]
       --skip-tls                          Skip TLS:443 probing (Azure control-plane inventory only)
   -o, --output <OUTPUT>                   Output format: table, json, csv, excel (alias: xlsx) [default: table]

@@ -35,8 +35,8 @@ pub struct Args {
     #[arg(long, default_value = "256")]
     pub tls_concurrency: NonZeroUsize,
 
-    /// Maximum DNS lookups per second for TLS probing (default 140 keeps A+AAAA under ~300 qps router caps)
-    #[arg(long, default_value = "140")]
+    /// Maximum DNS lookups per second for TLS probing (default 75 keeps A+AAAA + CNAME hops safely under ~300 qps router caps)
+    #[arg(long, default_value = "75")]
     pub dns_qps: NonZeroUsize,
 
     /// Timeout in milliseconds for each TLS:443 connect + handshake
