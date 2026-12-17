@@ -3,8 +3,8 @@
 //! Enumeration runs in three pipelined phases to minimize wall-clock time across hundreds
 //! of subscriptions while staying well within Azure Resource Graph and ARM throttling limits:
 //! - **Phase 1a**: All fast Azure Resource Graph queries + Public DNS zone listing run concurrently.
-//! - **Phase 1b**: All ARM REST subresource fan-outs (Front Door custom domains/origins and PaaS
-//!   firewalls) run in parallel with the targeted NSG rules lookup.
+//! - **Phase 1b**: All ARM REST subresource fan-outs (Front Door custom domains/origins/routes/rule
+//!   sets and PaaS firewalls) run in parallel with the targeted NSG rules lookup.
 //! - **Phase 2**: In-memory correlation, firewall/NSG filtering, FQDN-first resolution, and deduplication.
 
 pub mod app_gateway;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::azure::ArmClient;
 use crate::azure::subscriptions::Subscription;
 use crate::error::Result;
-use crate::model::{ExposureRecord, normalize_resource_id};
+use crate::model::{ExposureRecord, FrontDoorRouteRecord, normalize_resource_id};
 
 /// Shared context passed to all exposure enumerators.
 #[derive(Debug, Clone)]
@@ -58,6 +58,8 @@ impl EnumerationContext {
 /// Combined output of Azure control-plane enumeration.
 pub struct EnumerationOutput {
     pub records: Vec<ExposureRecord>,
+    /// Detailed Azure Front Door FQDN -> Route / RuleSet -> Origin mappings (Standard/Premium + non-migrated Classic).
+    pub fd_routes: Vec<FrontDoorRouteRecord>,
     /// Lowercased Public IP addresses belonging to third-party NVA firewalls (direct NICs or
     /// firewall-backed Load Balancers), used post-probe to filter unresponsive custom domains
     /// whose DNS routes through a blocking firewall.
@@ -75,6 +77,7 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     if ctx.subscription_ids.is_empty() {
         return Ok(EnumerationOutput {
             records: Vec::new(),
+            fd_routes: Vec::new(),
             nva_firewall_ips: HashSet::new(),
         });
     }
@@ -150,6 +153,7 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     );
 
     let nva_firewall_ips = public_ip::collect_nva_firewall_public_ips(&pip_data);
+    let fd_routes = fd.fd_routes;
 
     let mut combined = Vec::with_capacity(
         fd.records.len()
@@ -165,6 +169,7 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     deduplicate_and_sort(&mut combined);
     Ok(EnumerationOutput {
         records: combined,
+        fd_routes,
         nva_firewall_ips,
     })
 }

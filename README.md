@@ -24,7 +24,8 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
        │
        ▼
  Phase 1b — Overlapped Concurrent ARM REST Fan-out (HTTP/2, semaphore-bounded, 429-aware)
-  • Front Door Standard/Premium: customDomains, originGroups & origins
+  • Front Door Standard/Premium: customDomains, originGroups & origins, routes, ruleSets & rules
+    (Classic rulesEngines when ARG omits them)
   • PaaS firewalls not in ARG: Web App / Slot config/web, SQL/Synapse/PG/MySQL/Redis
     firewallRules, Service Bus/Event Hubs/Relay networkRuleSets/default
   • Targeted ARG lookup for ONLY the NSGs attached to public NICs, LB backend NICs,
@@ -52,15 +53,20 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
     reply (while keeping open default PaaS hostnames like *.azurewebsites.net)
        │
        ▼
- Structured Output (`table` | `csv` | `json` | `excel` .xlsx with frozen-header Table + Summary);
- diagnostics & timings on stderr
+ Phase 4 — Front Door Origin DNS (skippable with --skip-origin-dns)
+  • Resolves every unique Front Door origin hostname (shared DNS pacer + public-DNS recovery pass)
+  • Literal-IP origins are reported as `Direct IP` without a lookup
+       │
+       ▼
+ Structured Output (`.xlsx` multi-sheet workbook with frozen-header Tables + Summary,
+ or `csv` with an optional companion `--fd-routes-csv`); diagnostics & timings on stderr
 ```
 
 ### Key Design Choices
 - **Windows-friendly native TLS & static CRT**: ARM/ARG REST calls use `reqwest` with Windows `native-tls`, and TLS:443 probing uses `tokio-rustls` + `ring` + `webpki-roots` + `x509-parser` (no CMake/NASM/AWS-LC C build required).
 - **Zero redundant CLI auth calls**: [`TokenProvider`](./src/auth.rs) caches the ARM bearer token in memory behind a `RwLock` and refreshes it 5 minutes before expiry.
 - **Throttling resilience**: [`ArmClient`](./src/azure/mod.rs) honors `429`/`408`/`5xx`, `Retry-After`, and Azure Resource Graph's `x-ms-user-quota-resets-after` (`HH:MM:SS`) header with jittered exponential backoff.
-- **Router-safe DNS pacing & direct public-DNS recovery**: [`DnsPacer`](./src/tls.rs) defaults to `75` lookups/sec (~150 `A`+`AAAA` qps, leaving generous headroom under ~300 qps router limits even for multi-hop Azure CNAME chains). Any target that returns `DNS Not Found` during the bulk wave automatically enters a quiet-window recovery pass that verifies it directly via UDP `A`-record queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`, bypassing OS negative caches and local router DNS caps to confirm authoritative `NXDOMAIN`), with automatic fallback to gentle OS-resolver retries if outbound UDP:53 is blocked.
+- **Router-safe DNS pacing & direct public-DNS recovery**: [`DnsPacer`](./src/tls.rs) (shared by TLS probing and Front Door origin resolution) defaults to `75` lookups/sec (~150 `A`+`AAAA` qps, leaving generous headroom under ~300 qps router limits even for multi-hop Azure CNAME chains). Any target that returns `DNS Not Found` during the bulk wave automatically enters a quiet-window recovery pass that verifies it directly via UDP `A`-record queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`, bypassing OS negative caches and local router DNS caps to confirm authoritative `NXDOMAIN`), with automatic fallback to gentle OS-resolver retries if outbound UDP:53 is blocked.
 
 ---
 
@@ -72,8 +78,8 @@ Every enumerator attempts all available FQDN sources (service hostnames, custom 
 
 | Resource Type | Category | Exposed Endpoints Checked | Implemented Skip Conditions |
 | :--- | :--- | :--- | :--- |
-| `Microsoft.Cdn/profiles` + `Microsoft.Cdn/profiles/afdEndpoints` (Azure Front Door Standard/Premium) | `Azure Front Door` | Custom domains, `*.azurefd.net` endpoints, transitive Azure DNS `CNAME`s | Skips disabled `afdEndpoints` (`enabledState == Disabled`). Also indexes all enabled origins & Private Link targets to exclude downstream Application Gateways. |
-| `Microsoft.Network/frontDoors` (Azure Front Door Classic) | `Azure Front Door` | Frontend endpoint hostnames (custom domains & `*.azurefd.net`), `CNAME` aliases | Skips migrated, disabled, or deleting profiles (`resourceState` in `Migrated`/`Disabled`/`Deleting`, `enabledState == Disabled`, or `extendedProperties.MigratedTo` non-empty). |
+| `Microsoft.Cdn/profiles` + `Microsoft.Cdn/profiles/afdEndpoints` (Azure Front Door Standard/Premium) | `Azure Front Door` | Custom domains, `*.azurefd.net` endpoints, transitive Azure DNS `CNAME`s | Skips disabled `afdEndpoints` (`enabledState == Disabled`). Also indexes all enabled origins & Private Link targets to exclude downstream Application Gateways. The `Front Door Routing` dataset still lists disabled endpoints/routes/origins with a `State`. |
+| `Microsoft.Network/frontDoors` (Azure Front Door Classic) | `Azure Front Door` | Frontend endpoint hostnames (custom domains & `*.azurefd.net`), `CNAME` aliases | Skips migrated or deleting profiles (`resourceState` in `Migrated`/`Deleting`, or `extendedProperties.MigratedTo` non-empty) everywhere; disabled profiles are skipped in `Public Exposure` but listed (as `Disabled (Profile)`) in `Front Door Routing`. |
 | `Microsoft.Cdn/profiles/endpoints` (Classic Azure CDN) | `Other PaaS Public Endpoint` | Custom domains, CDN endpoint `hostName`, `CNAME` aliases | Skips endpoints with `resourceState` in `Stopped` or `Deleting`. |
 | `Microsoft.Network/applicationGateways` | `Public App Gateway` | Public `httpListeners` `hostName`/`hostNames`, Azure DNS `A`/Alias/`CNAME`, Traffic Manager, PIP `dnsSettings.fqdn`/`reverseFqdn`, or IP fallback | Skips private-only gateways (no public `frontendIPConfiguration` OR zero `httpListeners` bound to a public frontend, e.g. v2 management-only PIPs); skips gateways behind Azure Front Door (matched via Private Link target ID, Public IP, PIP FQDN, DNS FQDN, or when all public listener hostnames are fronted by Front Door); skips gateways whose subnet NSG blocks arbitrary internet inbound (`*`/`Internet`/`0.0.0.0/0`/`::/0`, ignoring `65200-65535` management port and ASG-only destination rules); skips individual listeners bound to private frontends or fronted by Front Door. *(Stopped gateways with public listeners and no NSG/Front Door block are kept and annotated `state=Stopped`.)* |
 | `Microsoft.Network/trafficManagerProfiles` | `Other PaaS Public Endpoint` | `dnsConfig.fqdn` + Azure DNS `CNAME`s (also indexes backend targets for PIP/AppGW FQDN enrichment) | Skips disabled profiles (`profileStatus == Disabled`); ignores disabled endpoints when building target mappings. |
@@ -132,13 +138,14 @@ Every enumerator attempts all available FQDN sources (service hostnames, custom 
 
 Output rows are sorted case-insensitively by **Subscription → Resource Group → Resource Kind** (then resource name and endpoint).
 
-When exporting to **Excel (`.xlsx`)**, the workbook contains two sheets:
+When exporting to **Excel (`.xlsx`)**, the workbook contains three sheets:
 - **`Public Exposure`**: A native Excel Table (`PublicExposureTable`) with AutoFilter dropdowns on all 22 columns, frozen first header row, and color-coded `TLS Status` & `Days to Expiry` cells.
-- **`Summary`**: Executive overview tables (Totals, **By Resource Type** showing `FQDNs`, `IP Only`, and `Total Records` sorted descending by FQDNs owned, and **By TLS / Reachability Status**).
+- **`Front Door Routing`**: A native Excel Table (`FrontDoorRoutingTable`, 21 columns) that mirrors how the Azure Portal matches a request: `FQDN` + `Patterns` + `Accepted Protocols` select a `Route`, whose default origin group can be replaced by Rule Sets. Covers Standard/Premium and non-migrated Classic profiles, default `*.azurefd.net` domains, and unrouted/dangling FQDNs (see [Front Door Routing columns](#front-door-routing-columns)).
+- **`Summary`**: Executive overview tables (Totals, **By Resource Type** showing `FQDNs`, `IP Only`, and `Total Records` sorted descending by FQDNs owned, **By TLS / Reachability Status**, and **Front Door Routing Summary**).
 
 Existing output files at `-f` / `--out-file` are overwritten; a preflight check runs before scanning to fail fast if the parent folder is missing or the file is locked (e.g. open in Excel).
 
-In Excel (`.xlsx`), CSV, and JSON output, every discovered record includes:
+In Excel (`.xlsx`) and CSV output, every discovered exposure record includes:
 
 | Column | Description |
 | :--- | :--- |
@@ -186,6 +193,58 @@ In Excel (`.xlsx`), CSV, and JSON output, every discovered record includes:
 | `Wildcard (Not Probed)` | Wildcard listener hostname with no associated Public IP |
 | `Skipped` | `--skip-tls` was specified |
 
+### Front Door Routing columns
+
+The `Front Door Routing` sheet (or the CSV written with `--fd-routes-csv`, which uses the same columns in `snake_case`) reads left to right as the portal does: *if a request matches the **FQDN** AND the **Patterns** AND the **Accepted Protocols**, THEN this is the **Route**.*
+
+| Column | Description |
+| :--- | :--- |
+| `Subscription ID`, `Subscription Name`, `Resource Group`, `Front Door Name`, `SKU`, `Endpoint` | Where the Front Door lives (`Endpoint` is the Standard/Premium `afdEndpoint`; empty for Classic) |
+| `FQDN`, `FQDN Type` | Frontend hostname: `Custom Domain`, `Default (*.azurefd.net)`, or unrouted/dangling variants |
+| `Patterns` | Route "Patterns to match" (`/*` when empty) |
+| `Accepted Protocols` | `HTTP`, `HTTPS`, or `HTTP, HTTPS` (with `(HTTPS Redirect)` when enabled) |
+| `Route` | Route (Classic: routing rule) name; `-` when no route serves the FQDN |
+| `Origin Routing` | How traffic reaches the origin group (see below) |
+| `Rule Condition` | Conditions/rewrite of the Rule Set rule(s) that change the origin group |
+| `Origin Group`, `Origin Path` | Origin group (Classic: backend pool) and its path prefix |
+| `Origin FQDN`, `Origin Host Header`, `Origin IP` | Origin hostname, host header sent to it, and its resolved (or literal) IPs |
+| `Origin Resolution Status`, `Resolved At (UTC)` | DNS outcome and timestamp (empty for `Direct IP`) |
+| `State` | Composite enabled/validated state of the whole path |
+
+#### `Origin Routing`
+| Value | Meaning |
+| :--- | :--- |
+| `Default (Route)` | The origin group configured on the route (listed first for each route) |
+| `Changed by RuleSet '<rs>' (rule: X)` | A Rule Set rule may replace the route's origin group with this one when its conditions match (`rules: X, Y` when several rules in the same Rule Set target the same group) |
+| `Redirected by RuleSet '<rs>' (rule: X)` | An unconditional rule redirects the traffic; the route's placeholder origin group is not reported |
+| `Redirect Only (Route)` | The route has no origin of its own and only redirects |
+| `Default Domain Unlinked` | The default `*.azurefd.net` name exists but `linkToDefaultDomain` is disabled on every route |
+| `No Route` | The FQDN is attached to the profile but no route serves it |
+
+Rules that provably cannot match the row's FQDN (Host header, `UrlPath`/`RequestPath`, full-URL conditions) or route patterns are pruned, and `Stop` processing is honored.
+
+### `Front Door Routing` Status & State Values
+
+#### `Origin Resolution Status`
+| Value | Meaning |
+| :--- | :--- |
+| `Resolved` | Origin is configured in Front Door as a **DNS hostname** (`Origin FQDN`), and live DNS lookup returned one or more `A`/`AAAA` IPs (`Origin IP`) at `Resolved At (UTC)` |
+| `Direct IP` | Origin is configured in Front Door **directly as a literal IP address** rather than a hostname (`Origin FQDN` is empty; no DNS lookup needed) |
+| `Unresolved (NXDOMAIN)` / `Unresolved (Timeout)` | Origin is configured as a hostname, and live DNS lookup (including public-DNS `1.1.1.1`/`8.8.8.8` verification) could not resolve it |
+| `No Origin (...)` | FQDN or route has no backend origin (`linkToDefaultDomain=Disabled`, `No Routes on Endpoint`, `Unassociated Custom Domain`, `Unrouted Frontend`, `Redirect Only`, `Empty Origin Group`, or `Dangling/Unonboarded CNAME`) |
+| `... [Private Link (...)]` | Suffix indicating the origin connects via Azure Front Door Premium / Classic Private Link |
+
+#### `State`
+| Value | Meaning |
+| :--- | :--- |
+| `Active` | Every layer in the path (`Profile/Endpoint` → `Domain Validation` → `Route` → `Origin`) is enabled and serving traffic |
+| `Disabled (Origin)` | Endpoint and route are enabled, **but this specific origin has `enabledState = Disabled`** inside its Origin Group / Backend Pool (e.g. passive DR or maintenance drain while sibling origins remain `Active`) |
+| `Disabled (Route)` | The Front Door route (`afdEndpoints/routes` or Classic `routingRule`) has `enabledState = Disabled` |
+| `Disabled (Endpoint)` / `Disabled (Profile)` | The entire `afdEndpoint` or Classic Front Door profile has `enabledState = Disabled` |
+| `Disabled (No Route)` | The FQDN exists on the Front Door profile, **but zero routes serve it** (e.g. custom domain never attached to a route, or default `*.azurefd.net` endpoint with `linkToDefaultDomain = Disabled` on all routes) |
+| `Disabled (Domain Validation: Pending \| TimedOut \| Rejected \| Expired)` | Custom domain is attached to a route, **but its DNS TXT ownership validation in Azure is not `Approved`** |
+| `Disabled (Unonboarded Domain)` | An Azure Public DNS `CNAME` points to Front Door, **but the hostname is not onboarded** on the Front Door profile |
+
 ---
 
 ## Prerequisites & Build
@@ -215,8 +274,10 @@ Options:
       --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS probing [default: 75]
       --tls-timeout-ms <TLS_TIMEOUT_MS>   Per-endpoint TLS:443 timeout in ms [default: 4000]
       --skip-tls                          Skip TLS:443 probing (Azure control-plane inventory only)
-  -o, --output <OUTPUT>                   Output format: table, json, csv, excel (alias: xlsx) [default: table]
-  -f, --out-file <OUT_FILE>               Output file path (aliases: --file, --output-file; auto-enables Excel when ending in .xlsx; defaults to stdout, or azure-public-exposure.xlsx for excel)
+      --skip-origin-dns                   Skip DNS resolution of Azure Front Door origin hostnames
+  -o, --output <OUTPUT>                   Output format: excel (alias: xlsx) or csv [default: excel, or inferred from -f]
+  -f, --out-file <OUT_FILE>               Output file path (aliases: --file, --output-file; defaults to azure-public-exposure.xlsx for excel, or stdout for csv)
+      --fd-routes-csv <FD_ROUTES_CSV>     Companion CSV file path for Front Door routing (only valid when main output is CSV; .xlsx output includes the Front Door Routing sheet automatically)
   -v, --verbose                           Print detailed per-phase diagnostics and timings to stderr
   -h, --help                              Print help
   -V, --version                           Print version
@@ -225,24 +286,21 @@ Options:
 ### Examples
 
 ```powershell
-# 1. Export directly to a formatted Excel workbook (auto-enables Excel when ending in .xlsx)
-.\target\release\rust-public-fqdn-inventory.exe -f exposures.xlsx
+# 1. Export to the default multi-sheet Excel workbook (azure-public-exposure.xlsx)
+.\target\release\rust-public-fqdn-inventory.exe
 
-# 2. Export to a custom path with verbose progress on stderr
-.\target\release\rust-public-fqdn-inventory.exe -o excel -f C:\reports\tenant-exposure.xlsx -v
+# 2. Export to a custom Excel workbook path with verbose progress on stderr
+.\target\release\rust-public-fqdn-inventory.exe -f C:\reports\tenant-exposure.xlsx -v
 
-# 3. Export UTF-8 CSV directly to a file
-.\target\release\rust-public-fqdn-inventory.exe -o csv -f exposures.csv -v
+# 3. Export UTF-8 CSV + companion Front Door routing CSV
+.\target\release\rust-public-fqdn-inventory.exe -f exposures.csv --fd-routes-csv fd-routes.csv -v
 
-# 4. Export JSON for automation
-.\target\release\rust-public-fqdn-inventory.exe -o json -f exposures.json
+# 4. Scan a specific tenant and two subscriptions into Excel
+.\target\release\rust-public-fqdn-inventory.exe -t <tenant-guid> -s <sub-1> -s <sub-2> -f exposures.xlsx
 
-# 5. Scan a specific tenant and two subscriptions, rendered as a table
-.\target\release\rust-public-fqdn-inventory.exe -t <tenant-guid> -s <sub-1> -s <sub-2>
-
-# 6. Fast control-plane-only Excel report (skip TLS/TCP probing)
+# 5. Fast control-plane report (skip TLS/TCP probing; add --skip-origin-dns to also skip origin DNS)
 .\target\release\rust-public-fqdn-inventory.exe --skip-tls -f exposures_no_tls.xlsx
 
-# 7. Tune DNS cap and probe concurrency for stricter/faster networks
+# 6. Tune DNS cap and probe concurrency for stricter/faster networks
 .\target\release\rust-public-fqdn-inventory.exe -f exposures.xlsx --concurrency 64 --tls-concurrency 256 --dns-qps 100 --tls-timeout-ms 3000
 ```

@@ -1,9 +1,11 @@
-//! High-parallelism TLS:443 prober with router-safe paced DNS resolution and X.509 chain parsing.
+//! High-parallelism TLS/TCP prober with router-safe paced DNS resolution and X.509 chain parsing.
+//! It also resolves Azure Front Door origin hostnames for the `Front Door Routing` dataset
+//! ([`resolve_front_door_origins`]), sharing the same [`DnsPacer`] and retry logic.
 //!
 //! Key design goals:
 //! - **Fast**: Probes up to `--tls-concurrency` (default 256) unique endpoints in parallel and
 //!   deduplicates identical targets across records so each FQDN/IP is probed at most once.
-//! - **Router-safe DNS**: Uses [`DnsPacer`] (`--dns-qps`, default 140) to smooth lookups below
+//! - **Router-safe DNS**: Uses [`DnsPacer`] (`--dns-qps`, default 75) to smooth lookups below
 //!   consumer router DNS rate limits (~300 qps when accounting for dual-stack `A`+`AAAA`), and
 //!   retries transient DNS failures/timeouts with exponential backoff.
 //! - **Complete certificate inspection**: Wraps `rustls`'s `WebPkiServerVerifier` in
@@ -28,7 +30,9 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Name};
 
-use crate::model::{EndpointKind, ExposureRecord, TlsProbeResult, normalize_fqdn};
+use crate::model::{
+    EndpointKind, ExposureRecord, FrontDoorRouteRecord, TlsProbeResult, normalize_fqdn,
+};
 
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 const DNS_MAX_RETRIES: usize = 3;
@@ -48,6 +52,15 @@ pub struct TlsProbeConfig {
     pub concurrency: usize,
     pub dns_qps: usize,
     pub timeout: Duration,
+    pub verbose: bool,
+}
+
+/// Configuration for paced DNS resolution of Azure Front Door origin hostnames.
+#[derive(Debug, Clone, Copy)]
+pub struct OriginDnsConfig {
+    pub concurrency: usize,
+    pub dns_qps: usize,
+    pub skip_dns: bool,
     pub verbose: bool,
 }
 
@@ -367,6 +380,200 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
         "Probed {unique_count} unique target(s) in {:.2}s (records: {valid_count} Valid TLS, {cert_issue_count} cert issues, {tcp_reachable_count} TCP Reachable non-443, {unreachable_count} unreachable/UDP/DNS failed; promoted {promoted} IP-only record(s) to FQDN via TLS cert).",
         started.elapsed().as_secs_f64()
     );
+}
+
+/// Resolves DNS (`A`/`AAAA`) for all unique non-IP Front Door origin hostnames with smooth QPS
+/// pacing, public-DNS (`1.1.1.1`/`8.8.8.8`) verification for unresolved names, and UTC timestamps.
+pub async fn resolve_front_door_origins(
+    fd_routes: &mut [FrontDoorRouteRecord],
+    cfg: OriginDnsConfig,
+) {
+    if fd_routes.is_empty() {
+        return;
+    }
+
+    let started = Instant::now();
+    let mut unique_hosts: HashSet<String> = HashSet::new();
+
+    for row in fd_routes.iter_mut() {
+        let Some(raw) = row
+            .raw_origin_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            row.origin_fqdn = None;
+            row.origin_ip = Some(ip.to_string());
+            row.origin_resolution_status =
+                with_private_link_note("Direct IP", row.private_link_note.as_deref());
+            row.resolved_at_utc = None;
+        } else if let Some(norm_host) = normalize_fqdn(raw) {
+            row.origin_fqdn = Some(norm_host.clone());
+            if cfg.skip_dns {
+                row.origin_resolution_status =
+                    with_private_link_note("Skipped", row.private_link_note.as_deref());
+            } else {
+                unique_hosts.insert(norm_host);
+            }
+        }
+    }
+
+    if cfg.skip_dns || unique_hosts.is_empty() {
+        return;
+    }
+
+    let unique_count = unique_hosts.len();
+    if cfg.verbose {
+        eprintln!(
+            "[origin-dns] Resolving {unique_count} unique Front Door origin hostname(s) (concurrency={}, dns_qps={})...",
+            cfg.concurrency, cfg.dns_qps
+        );
+    }
+
+    let pacer = Arc::new(DnsPacer::new(cfg.dns_qps));
+    let semaphore = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
+    let mut tasks = JoinSet::new();
+
+    for host in unique_hosts {
+        let sem = Arc::clone(&semaphore);
+        let pacer = Arc::clone(&pacer);
+        tasks.spawn(async move {
+            let _permit = sem.acquire_owned().await.expect("semaphore never closed");
+            let res = resolve_with_pacing_and_retry(&host, 443, &pacer, false).await;
+            let ts = current_utc_iso8601();
+            (host, res, ts)
+        });
+    }
+
+    let mut outcomes: HashMap<String, (Result<Vec<String>, String>, String)> =
+        HashMap::with_capacity(unique_count);
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((host, res, ts)) = joined {
+            let mapped = res.map(|addrs| dedup_resolved_ips(&addrs));
+            outcomes.insert(host, (mapped, ts));
+        }
+    }
+
+    // Verify any unresolved origin hostnames directly against public DNS (`1.1.1.1` / `8.8.8.8`)
+    // after a brief quiet window so router DNS rate-limits or local negative caches never cause false positives.
+    let failed_hosts: Vec<String> = outcomes
+        .iter()
+        .filter(|(_, (res, _))| res.is_err())
+        .map(|(h, _)| h.clone())
+        .collect();
+    if !failed_hosts.is_empty() {
+        let recovery_qps = DNS_RECOVERY_QPS.min(cfg.dns_qps.max(1));
+        if cfg.verbose {
+            eprintln!(
+                "[origin-dns] Waiting {}s then verifying {} unresolved origin(s) via public DNS at {recovery_qps} qps...",
+                DNS_RECOVERY_COOLDOWN.as_secs(),
+                failed_hosts.len()
+            );
+        }
+        tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
+
+        let recovery_pacer = Arc::new(DnsPacer::new(recovery_qps));
+        let mut recovery_tasks = JoinSet::new();
+        for host in failed_hosts {
+            let sem = Arc::clone(&semaphore);
+            let pacer = Arc::clone(&recovery_pacer);
+            recovery_tasks.spawn(async move {
+                let _permit = sem.acquire_owned().await.expect("semaphore never closed");
+                let res = resolve_with_pacing_and_retry(&host, 443, &pacer, true).await;
+                let ts = current_utc_iso8601();
+                (host, res, ts)
+            });
+        }
+
+        while let Some(joined) = recovery_tasks.join_next().await {
+            if let Ok((host, res, ts)) = joined {
+                let mapped = res.map(|addrs| dedup_resolved_ips(&addrs));
+                outcomes.insert(host, (mapped, ts));
+            }
+        }
+    }
+
+    let mut resolved_ok = 0usize;
+    let mut unresolved_count = 0usize;
+    for (res, _) in outcomes.values() {
+        if res.is_ok() {
+            resolved_ok += 1;
+        } else {
+            unresolved_count += 1;
+        }
+    }
+
+    for row in fd_routes.iter_mut() {
+        let Some(ref host) = row.origin_fqdn else {
+            continue;
+        };
+        if let Some((res, ts)) = outcomes.get(host) {
+            row.resolved_at_utc = Some(ts.clone());
+            match res {
+                Ok(ips) => {
+                    row.origin_ip = Some(ips.join(", "));
+                    row.origin_resolution_status =
+                        with_private_link_note("Resolved", row.private_link_note.as_deref());
+                }
+                Err(err) => {
+                    row.origin_ip = None;
+                    let label = classify_origin_dns_error(err);
+                    row.origin_resolution_status =
+                        with_private_link_note(&label, row.private_link_note.as_deref());
+                }
+            }
+        }
+    }
+
+    eprintln!(
+        "Resolved {unique_count} unique Front Door origin hostname(s) in {:.2}s ({resolved_ok} resolved, {unresolved_count} unresolved).",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+fn dedup_resolved_ips(addrs: &[SocketAddr]) -> Vec<String> {
+    let mut ips: Vec<(u8, String)> = addrs
+        .iter()
+        .map(|a| (if a.is_ipv4() { 0 } else { 1 }, a.ip().to_string()))
+        .collect();
+    ips.sort();
+    ips.dedup();
+    ips.into_iter().map(|(_, s)| s).collect()
+}
+
+fn classify_origin_dns_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("nxdomain")
+        || lower.contains("no addresses")
+        || lower.contains("no such host")
+        || lower.contains("not known")
+        || lower.contains("11001")
+    {
+        "Unresolved (NXDOMAIN)".to_owned()
+    } else if lower.contains("timed out") {
+        "Unresolved (Timeout)".to_owned()
+    } else {
+        "Unresolved".to_owned()
+    }
+}
+
+fn with_private_link_note(status: &str, pl_note: Option<&str>) -> String {
+    match pl_note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pl) => format!("{status} [{pl}]"),
+        None => status.to_owned(),
+    }
+}
+
+fn current_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    format_unix_utc(secs)
 }
 
 /// Promotes `PublicIpFallback` records to real FQDNs whenever the presented TLS certificate
@@ -1372,5 +1579,86 @@ mod tests {
         nx[2] = 0x81;
         nx[3] = 0x83;
         assert_eq!(parse_dns_a_response(&nx, 0x1234), DnsPacketResult::NxDomain);
+    }
+
+    #[tokio::test]
+    async fn resolves_ip_literal_origins_and_preserves_no_origin_rows() {
+        let mut routes = vec![
+            FrontDoorRouteRecord {
+                subscription_id: "sub1".to_owned(),
+                subscription_name: None,
+                resource_group: "rg1".to_owned(),
+                front_door_name: "afd1".to_owned(),
+                sku: "Standard_AzureFrontDoor".to_owned(),
+                endpoint_name: Some("ep1".to_owned()),
+                fqdn: "app.contoso.com".to_owned(),
+                fqdn_type: "Custom Domain".to_owned(),
+                patterns: "/*".to_owned(),
+                accepted_protocols: "HTTPS".to_owned(),
+                route: "default".to_owned(),
+                origin_routing: "Default (Route)".to_owned(),
+                rule_condition: None,
+                origin_group: Some("og1".to_owned()),
+                origin_path: None,
+                origin_fqdn: None,
+                origin_host_header: Some("app.contoso.com".to_owned()),
+                origin_ip: None,
+                origin_resolution_status: "Pending DNS".to_owned(),
+                resolved_at_utc: None,
+                state: "Active".to_owned(),
+                raw_origin_target: Some("198.51.100.77".to_owned()),
+                private_link_note: Some("Private Link (Approved)".to_owned()),
+            },
+            FrontDoorRouteRecord {
+                subscription_id: "sub1".to_owned(),
+                subscription_name: None,
+                resource_group: "rg1".to_owned(),
+                front_door_name: "afd1".to_owned(),
+                sku: "Standard_AzureFrontDoor".to_owned(),
+                endpoint_name: None,
+                fqdn: "orphan.contoso.com".to_owned(),
+                fqdn_type: "Custom Domain".to_owned(),
+                patterns: "-".to_owned(),
+                accepted_protocols: "-".to_owned(),
+                route: "-".to_owned(),
+                origin_routing: "No Route".to_owned(),
+                rule_condition: None,
+                origin_group: None,
+                origin_path: None,
+                origin_fqdn: None,
+                origin_host_header: None,
+                origin_ip: None,
+                origin_resolution_status: "No Origin (Unassociated Custom Domain)".to_owned(),
+                resolved_at_utc: None,
+                state: "Disabled (No Route)".to_owned(),
+                raw_origin_target: None,
+                private_link_note: None,
+            },
+        ];
+
+        resolve_front_door_origins(
+            &mut routes,
+            OriginDnsConfig {
+                concurrency: 4,
+                dns_qps: 50,
+                skip_dns: false,
+                verbose: false,
+            },
+        )
+        .await;
+
+        assert_eq!(routes[0].origin_fqdn, None);
+        assert_eq!(routes[0].origin_ip.as_deref(), Some("198.51.100.77"));
+        assert_eq!(
+            routes[0].origin_resolution_status,
+            "Direct IP [Private Link (Approved)]"
+        );
+        assert!(routes[0].resolved_at_utc.is_none());
+
+        assert_eq!(
+            routes[1].origin_resolution_status,
+            "No Origin (Unassociated Custom Domain)"
+        );
+        assert!(routes[1].resolved_at_utc.is_none());
     }
 }

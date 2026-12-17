@@ -1,17 +1,21 @@
 //! Native Excel (`.xlsx`) workbook exporter with formatted Excel Tables and a Summary sheet.
 //!
-//! Produces a two-sheet workbook designed for both technical teams and non-technical reviewers:
+//! Produces a three-sheet workbook designed for both technical teams and non-technical reviewers:
 //! - **Public Exposure**: Native Excel Table with AutoFilter dropdowns, frozen header row,
 //!   color-coded `TLS Status` and certificate expiry cells, and readable column widths.
-//! - **Summary**: High-level counts by endpoint kind, Azure exposure category, and TLS status.
+//! - **Front Door Routing**: Detailed FQDN → Route / Rule Set → Origin mapping across all
+//!   Standard/Premium and active non-migrated Classic Front Doors, including default
+//!   `*.azurefd.net` domains, unrouted/orphan FQDNs, origin DNS resolution IPs, UTC timestamps,
+//!   and composite active/disabled state.
+//! - **Summary**: High-level counts by endpoint kind, resource type, TLS status, and Front Door routing health.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use rust_xlsxwriter::{Color, Format, FormatAlign, Table, TableColumn, TableStyle, Workbook};
 
 use crate::error::Result;
-use crate::model::{EndpointKind, ExposureRecord};
+use crate::model::{EndpointKind, ExposureRecord, FrontDoorRouteRecord};
 
 /// Column headers and capped widths (in characters) for the main `Public Exposure` Excel Table.
 const COLUMNS: &[(&str, f64)] = &[
@@ -39,12 +43,42 @@ const COLUMNS: &[(&str, f64)] = &[
     ("Details", 42.0),
 ];
 
-/// Exports all discovered exposure records to a formatted `.xlsx` workbook at `path`.
-pub fn write_excel(records: &[ExposureRecord], path: &Path) -> Result<()> {
+/// Column headers and widths (in characters) for the `Front Door Routing` Excel Table.
+const FD_ROUTING_COLUMNS: &[(&str, f64)] = &[
+    ("Subscription ID", 38.0),
+    ("Subscription Name", 30.0),
+    ("Resource Group", 28.0),
+    ("Front Door Name", 30.0),
+    ("SKU", 26.0),
+    ("Endpoint", 28.0),
+    ("FQDN", 44.0),
+    ("FQDN Type", 24.0),
+    ("Patterns", 40.0),
+    ("Accepted Protocols", 28.0),
+    ("Route", 32.0),
+    ("Origin Routing", 56.0),
+    ("Rule Condition", 48.0),
+    ("Origin Group", 32.0),
+    ("Origin Path", 26.0),
+    ("Origin FQDN", 42.0),
+    ("Origin Host Header", 36.0),
+    ("Origin IP", 28.0),
+    ("Origin Resolution Status", 34.0),
+    ("Resolved At (UTC)", 22.0),
+    ("State", 28.0),
+];
+
+/// Exports all discovered exposure records and Front Door route mappings to a formatted `.xlsx` workbook at `path`.
+pub fn write_excel(
+    records: &[ExposureRecord],
+    fd_routes: &[FrontDoorRouteRecord],
+    path: &Path,
+) -> Result<()> {
     let mut workbook = Workbook::new();
 
     write_exposure_sheet(&mut workbook, records)?;
-    write_summary_sheet(&mut workbook, records)?;
+    write_front_door_routing_sheet(&mut workbook, fd_routes)?;
+    write_summary_sheet(&mut workbook, records, fd_routes)?;
 
     workbook.save(path)?;
     Ok(())
@@ -198,7 +232,102 @@ fn write_exposure_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> 
     Ok(())
 }
 
-fn write_summary_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> Result<()> {
+fn write_front_door_routing_sheet(
+    workbook: &mut Workbook,
+    fd_routes: &[FrontDoorRouteRecord],
+) -> Result<()> {
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("Front Door Routing")?;
+    sheet.set_freeze_panes(1, 0)?;
+
+    let fmt_valid = Format::new()
+        .set_background_color(Color::RGB(0xE2EFDA))
+        .set_font_color(Color::RGB(0x1E4620))
+        .set_bold();
+    let fmt_danger = Format::new()
+        .set_background_color(Color::RGB(0xFCE4D6))
+        .set_font_color(Color::RGB(0x9C0006))
+        .set_bold();
+    let fmt_warn = Format::new()
+        .set_background_color(Color::RGB(0xFFF2CC))
+        .set_font_color(Color::RGB(0x7F6000))
+        .set_bold();
+    let fmt_muted = Format::new()
+        .set_background_color(Color::RGB(0xEDEDED))
+        .set_font_color(Color::RGB(0x595959));
+
+    for (col_idx, (title, width)) in FD_ROUTING_COLUMNS.iter().enumerate() {
+        sheet.write_string(0, col_idx as u16, *title)?;
+        sheet.set_column_width(col_idx as u16, *width)?;
+    }
+
+    for (idx, r) in fd_routes.iter().enumerate() {
+        let row = (idx + 1) as u32;
+
+        sheet.write_string(row, 0, &r.subscription_id)?;
+        sheet.write_string(row, 1, r.subscription_name.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 2, &r.resource_group)?;
+        sheet.write_string(row, 3, &r.front_door_name)?;
+        sheet.write_string(row, 4, &r.sku)?;
+        sheet.write_string(row, 5, r.endpoint_name.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 6, &r.fqdn)?;
+        sheet.write_string(row, 7, &r.fqdn_type)?;
+        sheet.write_string(row, 8, &r.patterns)?;
+        sheet.write_string(row, 9, &r.accepted_protocols)?;
+        sheet.write_string(row, 10, &r.route)?;
+        sheet.write_string(row, 11, &r.origin_routing)?;
+        sheet.write_string(row, 12, r.rule_condition.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 13, r.origin_group.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 14, r.origin_path.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 15, r.origin_fqdn.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 16, r.origin_host_header.as_deref().unwrap_or(""))?;
+        sheet.write_string(row, 17, r.origin_ip.as_deref().unwrap_or(""))?;
+
+        let res_fmt = if r.origin_resolution_status.starts_with("Resolved")
+            || r.origin_resolution_status.starts_with("Direct IP")
+        {
+            &fmt_valid
+        } else if r.origin_resolution_status.starts_with("Unresolved") {
+            &fmt_danger
+        } else if r.origin_resolution_status.starts_with("No Origin") {
+            &fmt_warn
+        } else {
+            &fmt_muted
+        };
+        sheet.write_string_with_format(row, 18, &r.origin_resolution_status, res_fmt)?;
+
+        sheet.write_string(row, 19, r.resolved_at_utc.as_deref().unwrap_or(""))?;
+
+        let state_fmt = if r.state == "Active" {
+            &fmt_valid
+        } else {
+            &fmt_muted
+        };
+        sheet.write_string_with_format(row, 20, &r.state, state_fmt)?;
+    }
+
+    let last_row = fd_routes.len().max(1) as u32;
+    let last_col = (FD_ROUTING_COLUMNS.len() - 1) as u16;
+    let table_columns: Vec<TableColumn> = FD_ROUTING_COLUMNS
+        .iter()
+        .map(|(header, _)| TableColumn::new().set_header(*header))
+        .collect();
+    let table = Table::new()
+        .set_name("FrontDoorRoutingTable")
+        .set_style(TableStyle::Medium9)
+        .set_header_row(true)
+        .set_autofilter(true)
+        .set_columns(&table_columns);
+
+    sheet.add_table(0, 0, last_row, last_col, &table)?;
+    Ok(())
+}
+
+fn write_summary_sheet(
+    workbook: &mut Workbook,
+    records: &[ExposureRecord],
+    fd_routes: &[FrontDoorRouteRecord],
+) -> Result<()> {
     let sheet = workbook.add_worksheet();
     sheet.set_name("Summary")?;
 
@@ -282,6 +411,58 @@ fn write_summary_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> R
         "TLS Status",
         "Records",
         &tls_rows,
+        &fmt_count,
+    )?;
+
+    // Section 4: Front Door Routing Summary
+    let fd_start = tls_start + tls_rows.len().max(1) as u32 + 3;
+    sheet.write_string_with_format(fd_start - 1, 0, "Front Door Routing Summary", &fmt_section)?;
+
+    let distinct_fd_fqdns: HashSet<String> = fd_routes
+        .iter()
+        .map(|r| r.fqdn.to_ascii_lowercase())
+        .collect();
+    let default_fd_fqdns: HashSet<String> = fd_routes
+        .iter()
+        .filter(|r| r.fqdn_type == "Default (*.azurefd.net)")
+        .map(|r| r.fqdn.to_ascii_lowercase())
+        .collect();
+    let active_mappings = fd_routes.iter().filter(|r| r.state == "Active").count();
+    let disabled_mappings = fd_routes
+        .iter()
+        .filter(|r| r.state.starts_with("Disabled"))
+        .count();
+    let ruleset_mappings = fd_routes
+        .iter()
+        .filter(|r| r.origin_routing.starts_with("Changed by RuleSet"))
+        .count();
+    let no_origin_rows = fd_routes
+        .iter()
+        .filter(|r| r.origin_resolution_status.starts_with("No Origin"))
+        .count();
+    let unresolved_origins: HashSet<String> = fd_routes
+        .iter()
+        .filter(|r| r.origin_resolution_status.starts_with("Unresolved"))
+        .filter_map(|r| r.origin_fqdn.as_ref().map(|h| h.to_ascii_lowercase()))
+        .collect();
+
+    let fd_summary_rows = [
+        ("Total Front Door Route / FQDN Rows", fd_routes.len()),
+        ("Distinct Front Door FQDNs", distinct_fd_fqdns.len()),
+        ("Default (*.azurefd.net) FQDNs", default_fd_fqdns.len()),
+        ("Active Route / Origin Mappings", active_mappings),
+        ("Disabled Route / Origin Mappings", disabled_mappings),
+        ("Origins Reached via Rule Set", ruleset_mappings),
+        ("FQDNs / Routes Without Origin", no_origin_rows),
+        ("Unresolved Origin Hostnames", unresolved_origins.len()),
+    ];
+    write_kv_table(
+        sheet,
+        fd_start,
+        "FrontDoorSummaryTable",
+        "Front Door Metric",
+        "Count",
+        &fd_summary_rows,
         &fmt_count,
     )?;
 
@@ -396,7 +577,60 @@ mod tests {
             }),
         };
 
-        write_excel(&[rec], &tmp).unwrap();
+        let fd_rows = vec![
+            FrontDoorRouteRecord {
+                subscription_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                subscription_name: Some("Prod Sub".to_owned()),
+                resource_group: "rg-prod".to_owned(),
+                front_door_name: "afd-prod".to_owned(),
+                sku: "Premium_AzureFrontDoor".to_owned(),
+                endpoint_name: Some("ep-prod".to_owned()),
+                fqdn: "app.contoso.com".to_owned(),
+                fqdn_type: "Custom Domain".to_owned(),
+                patterns: "/*".to_owned(),
+                accepted_protocols: "HTTPS".to_owned(),
+                route: "default".to_owned(),
+                origin_routing: "Changed by RuleSet 'rsApi' (rule: toBackend)".to_owned(),
+                rule_condition: Some("UrlPath BeginsWith '/api'".to_owned()),
+                origin_group: Some("og-api".to_owned()),
+                origin_path: Some("/v1".to_owned()),
+                origin_fqdn: Some("api.contoso.internal".to_owned()),
+                origin_host_header: Some("api.contoso.com".to_owned()),
+                origin_ip: None,
+                origin_resolution_status: "Unresolved (NXDOMAIN) [Private Link (Approved, westeurope)]".to_owned(),
+                resolved_at_utc: Some("2026-12-17T14:00:00Z".to_owned()),
+                state: "Active".to_owned(),
+                raw_origin_target: None,
+                private_link_note: None,
+            },
+            FrontDoorRouteRecord {
+                subscription_id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                subscription_name: Some("Prod Sub".to_owned()),
+                resource_group: "rg-prod".to_owned(),
+                front_door_name: "afd-prod".to_owned(),
+                sku: "Premium_AzureFrontDoor".to_owned(),
+                endpoint_name: Some("ep-prod".to_owned()),
+                fqdn: "ep-prod-xyz.z01.azurefd.net".to_owned(),
+                fqdn_type: "Default (*.azurefd.net)".to_owned(),
+                patterns: "-".to_owned(),
+                accepted_protocols: "-".to_owned(),
+                route: "-".to_owned(),
+                origin_routing: "Default Domain Unlinked".to_owned(),
+                rule_condition: None,
+                origin_group: None,
+                origin_path: None,
+                origin_fqdn: None,
+                origin_host_header: None,
+                origin_ip: None,
+                origin_resolution_status: "No Origin (linkToDefaultDomain=Disabled)".to_owned(),
+                resolved_at_utc: None,
+                state: "Disabled (No Route)".to_owned(),
+                raw_origin_target: None,
+                private_link_note: None,
+            },
+        ];
+
+        write_excel(&[rec], &fd_rows, &tmp).unwrap();
         let meta = std::fs::metadata(&tmp).unwrap();
         assert!(meta.len() > 2_000);
         let _ = std::fs::remove_file(&tmp);
