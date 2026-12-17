@@ -115,6 +115,57 @@ pub struct ExposureRecord {
     pub backed_by_nva_firewall: bool,
 }
 
+/// A single Azure Front Door FQDN → Route/RuleSet → Origin mapping row (Standard/Premium or
+/// non-migrated Classic), including unrouted/orphan FQDNs and origin DNS resolution results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontDoorRouteRecord {
+    pub subscription_id: String,
+    pub subscription_name: Option<String>,
+    pub resource_group: String,
+    pub front_door_name: String,
+    /// Front Door SKU/tier (`Premium_AzureFrontDoor`, `Standard_AzureFrontDoor`, or `Classic`).
+    pub sku: String,
+    /// Endpoint name (`afdEndpoint` on Standard/Premium, `frontendEndpoint` on Classic, or `None` when unassigned).
+    pub endpoint_name: Option<String>,
+    /// Public frontend FQDN (`*.azurefd.net`, custom domain, or Azure DNS CNAME alias).
+    pub fqdn: String,
+    /// `Custom Domain`, `Default (*.azurefd.net)`, or `DNS CNAME Alias`.
+    pub fqdn_type: String,
+    /// Pure route `patternsToMatch` (as shown in Azure Portal `Patterns to match`, or `-` if unrouted).
+    pub patterns: String,
+    /// Accepted protocols on the route (`HTTPS`, `HTTP`, `HTTP, HTTPS`, `HTTP, HTTPS (HTTPS Redirect)`, or `-`).
+    pub accepted_protocols: String,
+    /// Exact Front Door Route / Routing Rule name selected when FQDN + Patterns + Accepted Protocols match (`-` if unrouted).
+    pub route: String,
+    /// How the origin group is selected on this route (`Default (Route)`, `Changed by RuleSet '<rs>' (rule: <name>)` /
+    /// `(rules: <n1>, <n2>)`, `Redirected by RuleSet '<rs>' (rule: <name>)`, `Redirect Only (Route)`, `Default Domain Unlinked`, `No Route`).
+    pub origin_routing: String,
+    /// Match conditions (and optional URL rewrite) when `origin_routing` comes from a RuleSet override.
+    pub rule_condition: Option<String>,
+    /// Origin group name (Standard/Premium) or backend pool name (Classic).
+    pub origin_group: Option<String>,
+    /// Configured `originPath` (Standard/Premium) or `customForwardingPath` (Classic), if set.
+    pub origin_path: Option<String>,
+    /// Origin hostname when configured as an FQDN (`None` when IP literal or no origin).
+    pub origin_fqdn: Option<String>,
+    /// Configured `originHostHeader` / `backendHostHeader`, if present.
+    pub origin_host_header: Option<String>,
+    /// DNS-resolved IP address(es) (comma-separated) or literal IP address.
+    pub origin_ip: Option<String>,
+    /// `Resolved`, `Direct IP`, `Unresolved (...)`, `No Origin (...)`, or `Skipped` (+ Private Link note if configured).
+    pub origin_resolution_status: String,
+    /// UTC ISO-8601 timestamp when origin DNS resolution completed.
+    pub resolved_at_utc: Option<String>,
+    /// Effective state across endpoint, route, and origin (`Active` or `Disabled (<layer>)`).
+    pub state: String,
+    /// Raw configured origin target (`hostName` / `address`) prior to DNS lookup.
+    #[serde(skip)]
+    pub raw_origin_target: Option<String>,
+    /// Optional Private Link metadata (`Private Link (...)`) appended to `origin_resolution_status`.
+    #[serde(skip)]
+    pub private_link_note: Option<String>,
+}
+
 /// Formats `resource_type` with an optional Azure `kind` or SKU qualifier.
 pub fn format_resource_kind(resource_type: &str, qualifier: Option<&str>) -> String {
     match qualifier.map(str::trim).filter(|q| !q.is_empty()) {
