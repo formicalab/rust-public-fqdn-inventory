@@ -118,15 +118,15 @@ async fn run() -> Result<()> {
     let nva_firewall_ips = enum_out.nva_firewall_ips;
     print_summary(&records, fd_routes.len(), enum_started.elapsed().as_secs_f64());
 
+    let dns = Arc::new(tls::RunDns::new(args.dns_qps.get()));
     // Step 4: Run high-parallelism TLS / non-443 TCP reachability check + certificate chain inspection.
     if !args.skip_tls {
         let probe_cfg = TlsProbeConfig {
             concurrency: args.tls_concurrency.get(),
-            dns_qps: args.dns_qps.get(),
             timeout: Duration::from_millis(args.tls_timeout_ms),
             verbose: args.verbose,
         };
-        tls::probe_records(&mut records, probe_cfg).await;
+        tls::probe_records(&mut records, probe_cfg, &dns).await;
 
         // Exclude endpoints fronted by a third-party NVA firewall (either directly or because
         // their public DNS resolves to a firewall Public IP) when they do not reply to TLS/TCP.
@@ -149,13 +149,15 @@ async fn run() -> Result<()> {
     {
         let origin_dns_cfg = OriginDnsConfig {
             concurrency: args.tls_concurrency.get(),
-            dns_qps: args.dns_qps.get(),
             skip_dns: args.skip_origin_dns,
             verbose: args.verbose,
         };
-        tls::resolve_front_door_origins(&mut fd_routes, origin_dns_cfg).await;
+        tls::resolve_front_door_origins(&mut fd_routes, origin_dns_cfg, &dns).await;
     }
 
+    if args.verbose {
+        dns.print_stats();
+    }
     print_output(
         &records,
         &fd_routes,
@@ -164,6 +166,9 @@ async fn run() -> Result<()> {
     )?;
     if let Some(ref fd_csv_path) = args.fd_routes_csv {
         write_fd_routes_csv(&fd_routes, fd_csv_path)?;
+    }
+    if args.verbose {
+        eprintln!("[total] Finished in {:.2}s", started_at.elapsed().as_secs_f64());
     }
     Ok(())
 }

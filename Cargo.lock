@@ -1259,7 +1259,7 @@ dependencies = [
 
 [[package]]
 name = "rust-public-fqdn-inventory"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "azure_core",

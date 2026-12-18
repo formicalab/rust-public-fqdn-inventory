@@ -503,9 +503,24 @@ async fn fetch_afd_profile_details(
         });
     }
 
-    let (custom_domains, origin_groups) = tokio::try_join!(
+    let fetch_origins = async {
+        let origin_groups = client
+            .get_all_pages::<AfdOriginGroup>(&origin_groups_path)
+            .await?;
+        let mut origin_tasks = JoinSet::new();
+        for og in origin_groups {
+            let client = Arc::clone(&client);
+            origin_tasks.spawn(async move {
+                let origins_path = format!("{}/origins?api-version={AFD_API_VERSION}", og.id);
+                let res = client.get_all_pages::<AfdOrigin>(&origins_path).await;
+                (normalize_resource_id(&og.id), og.name, res)
+            });
+        }
+        crate::error::Result::Ok(origin_tasks)
+    };
+    let (custom_domains, mut origin_tasks) = tokio::try_join!(
         client.get_all_pages::<AfdCustomDomain>(&domains_path),
-        client.get_all_pages::<AfdOriginGroup>(&origin_groups_path),
+        fetch_origins,
     )
     .map_err(|err| (row.name.clone(), err))?;
 
@@ -539,16 +554,6 @@ async fn fetch_afd_profile_details(
                 }
             }
         }
-    }
-
-    let mut origin_tasks = JoinSet::new();
-    for og in origin_groups {
-        let client = Arc::clone(&client);
-        origin_tasks.spawn(async move {
-            let origins_path = format!("{}/origins?api-version={AFD_API_VERSION}", og.id);
-            let res = client.get_all_pages::<AfdOrigin>(&origins_path).await;
-            (normalize_resource_id(&og.id), og.name, res)
-        });
     }
 
     let mut ruleset_tasks = JoinSet::new();

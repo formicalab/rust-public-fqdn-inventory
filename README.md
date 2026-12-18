@@ -66,7 +66,9 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
 - **Windows-friendly native TLS & static CRT**: ARM/ARG REST calls use `reqwest` with Windows `native-tls`, and TLS:443 probing uses `tokio-rustls` + `ring` + `webpki-roots` + `x509-parser` (no CMake/NASM/AWS-LC C build required).
 - **Zero redundant CLI auth calls**: [`TokenProvider`](./src/auth.rs) caches the ARM bearer token in memory behind a `RwLock` and refreshes it 5 minutes before expiry.
 - **Throttling resilience**: [`ArmClient`](./src/azure/mod.rs) honors `429`/`408`/`5xx`, `Retry-After`, and Azure Resource Graph's `x-ms-user-quota-resets-after` (`HH:MM:SS`) header with jittered exponential backoff.
-- **Router-safe DNS pacing & direct public-DNS recovery**: [`DnsPacer`](./src/tls.rs) (shared by TLS probing and Front Door origin resolution) defaults to `75` lookups/sec (~150 `A`+`AAAA` qps, leaving generous headroom under ~300 qps router limits even for multi-hop Azure CNAME chains). Any target that returns `DNS Not Found` during the bulk wave automatically enters a quiet-window recovery pass that verifies it directly via UDP `A`-record queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`, bypassing OS negative caches and local router DNS caps to confirm authoritative `NXDOMAIN`), with automatic fallback to gentle OS-resolver retries if outbound UDP:53 is blocked.
+- **Run-scoped DNS reuse and paced recovery**: TLS probing and Front Door origin resolution share successful and in-flight DNS lookups by hostname, even when the ports differ. Failures remain eligible for retry. The normal pace is `75` lookups/sec by default; after a quiet window, unresolved names are checked with UDP `A` and `AAAA` queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`) at up to `40` queries/sec (never above `--dns-qps`). Recovery distinguishes NXDOMAIN from having neither address record and falls back to the OS resolver if public DNS cannot give a usable result.
+
+Use `--verbose` to see DNS attempt and reuse counts and total elapsed time. To measure DNS reuse without Azure credentials or external DNS, run `cargo test --release --locked benchmark_dns_reuse -- --ignored --nocapture`. This compares cached and uncached lookup scheduling on a fixed loopback workload; it does not measure tenant scan time.
 
 ---
 
@@ -271,7 +273,7 @@ Options:
   -s, --subscription <SUBSCRIPTIONS>      Restrict to specific subscription ID(s) (repeatable)
   -p, --concurrency <CONCURRENCY>         Max concurrent Azure API requests [default: 64]
       --tls-concurrency <TLS_CONCURRENCY> Max concurrent TLS:443 probes [default: 256]
-      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS probing [default: 75]
+      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS and origin DNS [default: 75]
       --tls-timeout-ms <TLS_TIMEOUT_MS>   Per-endpoint TLS:443 timeout in ms [default: 4000]
       --skip-tls                          Skip TLS:443 probing (Azure control-plane inventory only)
       --skip-origin-dns                   Skip DNS resolution of Azure Front Door origin hostnames
