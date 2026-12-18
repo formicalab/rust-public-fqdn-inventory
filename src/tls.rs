@@ -1,6 +1,6 @@
 //! High-parallelism TLS/TCP prober with router-safe paced DNS resolution and X.509 chain parsing.
 //! It also resolves Azure Front Door origin hostnames for the `Front Door Routing` dataset
-//! ([`resolve_front_door_origins`]), sharing the same [`DnsPacer`] and retry logic.
+//! ([`resolve_front_door_origins`]), sharing run-scoped lookups via [`RunDns`].
 //!
 //! Key design goals:
 //! - **Fast**: Probes up to `--tls-concurrency` (default 256) unique endpoints in parallel and
@@ -13,8 +13,8 @@
 //!   while still capturing the full returned X.509 chain on expired, self-signed, or mismatched certs.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Name};
@@ -50,7 +50,6 @@ static DNS_TX_ID: AtomicU16 = AtomicU16::new(1);
 #[derive(Debug, Clone, Copy)]
 pub struct TlsProbeConfig {
     pub concurrency: usize,
-    pub dns_qps: usize,
     pub timeout: Duration,
     pub verbose: bool,
 }
@@ -59,7 +58,6 @@ pub struct TlsProbeConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct OriginDnsConfig {
     pub concurrency: usize,
-    pub dns_qps: usize,
     pub skip_dns: bool,
     pub verbose: bool,
 }
@@ -69,6 +67,7 @@ pub struct OriginDnsConfig {
 struct DnsPacer {
     interval: Duration,
     next_slot: tokio::sync::Mutex<Instant>,
+    attempts: AtomicUsize,
 }
 
 impl DnsPacer {
@@ -78,6 +77,7 @@ impl DnsPacer {
         Self {
             interval,
             next_slot: tokio::sync::Mutex::new(Instant::now()),
+            attempts: AtomicUsize::new(0),
         }
     }
 
@@ -94,6 +94,95 @@ impl DnsPacer {
         if wait_until > now {
             tokio::time::sleep(wait_until - now).await;
         }
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
+struct DnsLookup {
+    ips: Vec<IpAddr>,
+    resolved_at: String,
+}
+
+type DnsEntry = Arc<OnceCell<Result<DnsLookup, String>>>;
+
+/// One resolver for both report stages. IP literals bypass DNS, and ports are applied after lookup.
+pub struct RunDns {
+    qps: usize,
+    normal: DnsPacer,
+    recovery: DnsPacer,
+    entries: Mutex<HashMap<String, DnsEntry>>,
+    reused: AtomicUsize,
+}
+
+impl RunDns {
+    pub fn new(qps: usize) -> Self {
+        Self {
+            qps,
+            normal: DnsPacer::new(qps),
+            recovery: DnsPacer::new(DNS_RECOVERY_QPS.min(qps)),
+            entries: Mutex::new(HashMap::new()),
+            reused: AtomicUsize::new(0),
+        }
+    }
+
+    async fn lookup(&self, host: &str, recovery: bool) -> Result<DnsLookup, String> {
+        self.lookup_with(host, async || {
+            let pacer = if recovery {
+                &self.recovery
+            } else {
+                &self.normal
+            };
+            resolve_with_pacing_and_retry(host, pacer, recovery).await
+        })
+        .await
+    }
+
+    async fn lookup_with(
+        &self,
+        host: &str,
+        resolve: impl AsyncFnOnce() -> Result<Vec<IpAddr>, String>,
+    ) -> Result<DnsLookup, String> {
+        let host = host.to_ascii_lowercase();
+        let entry = {
+            let mut entries = self.entries.lock().expect("DNS cache lock poisoned");
+            if let Some(entry) = entries.get(&host) {
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(entry)
+            } else {
+                let entry = Arc::new(OnceCell::new());
+                entries.insert(host.clone(), Arc::clone(&entry));
+                entry
+            }
+        };
+        let result = entry
+            .get_or_init(|| async {
+                resolve().await.map(|ips| DnsLookup {
+                    ips,
+                    resolved_at: current_utc_iso8601(),
+                })
+            })
+            .await;
+        if result.is_err() {
+            // Existing waiters share this failure; a later lookup may retry it.
+            let mut entries = self.entries.lock().expect("DNS cache lock poisoned");
+            if entries
+                .get(&host)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                entries.remove(&host);
+            }
+        }
+        result.clone()
+    }
+
+    pub fn print_stats(&self) {
+        eprintln!(
+            "[dns] {} primary lookup attempt(s), {} recovery query/lookup attempt(s), {} cached or in-flight result(s) reused",
+            self.normal.attempts.load(Ordering::Relaxed),
+            self.recovery.attempts.load(Ordering::Relaxed),
+            self.reused.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -194,7 +283,7 @@ struct ProbeKey {
 
 /// Probes port 443 over TLS for every unique endpoint across `records` with high parallelism,
 /// paced DNS resolution with retries, and full X.509 certificate chain inspection.
-pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) {
+pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, dns: &Arc<RunDns>) {
     if records.is_empty() {
         return;
     }
@@ -211,7 +300,6 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
             .build()
             .expect("valid built-in WebPKI root store");
 
-    let pacer = Arc::new(DnsPacer::new(cfg.dns_qps));
     let semaphore = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
 
     // Deduplicate unique targets so each unique (FQDN/IP, probe mode) is resolved and probed at most once.
@@ -234,7 +322,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
             "[tls] Probing {unique_count} unique target(s) across {} record(s) (concurrency={}, dns_qps={}, timeout={}ms)...",
             records.len(),
             cfg.concurrency,
-            cfg.dns_qps,
+            dns.qps,
             cfg.timeout.as_millis()
         );
     }
@@ -242,14 +330,14 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
     let mut tasks = JoinSet::new();
     for key in unique_targets {
         let sem = Arc::clone(&semaphore);
-        let pacer = Arc::clone(&pacer);
+        let dns = Arc::clone(dns);
         let provider = Arc::clone(&crypto_provider);
         let verifier = Arc::clone(&webpki_verifier);
         let timeout = cfg.timeout;
 
         tasks.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-            let res = probe_one(&key, &pacer, provider, verifier, timeout, false).await;
+            let res = probe_one(&key, &dns, provider, verifier, timeout, false).await;
             (key, res)
         });
     }
@@ -281,7 +369,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
         .collect();
     if !dns_failed_keys.is_empty() {
         let failed_total = dns_failed_keys.len();
-        let recovery_qps = DNS_RECOVERY_QPS.min(cfg.dns_qps.max(1));
+        let recovery_qps = DNS_RECOVERY_QPS.min(dns.qps);
         if cfg.verbose {
             eprintln!(
                 "[tls] Waiting {}s then verifying {failed_total} unresolved DNS target(s) against public DNS at {recovery_qps} qps...",
@@ -290,17 +378,16 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
         }
         tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
 
-        let recovery_pacer = Arc::new(DnsPacer::new(recovery_qps));
         let mut recovery_tasks = JoinSet::new();
         for key in dns_failed_keys {
             let sem = Arc::clone(&semaphore);
-            let pacer = Arc::clone(&recovery_pacer);
+            let dns = Arc::clone(dns);
             let provider = Arc::clone(&crypto_provider);
             let verifier = Arc::clone(&webpki_verifier);
             let timeout = cfg.timeout;
             recovery_tasks.spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-                let res = probe_one(&key, &pacer, provider, verifier, timeout, true).await;
+                let res = probe_one(&key, &dns, provider, verifier, timeout, true).await;
                 (key, res)
             });
         }
@@ -314,10 +401,10 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
                 results.insert(key, res);
             }
         }
-        let confirmed_nx = failed_total.saturating_sub(recovered);
+        let unresolved = failed_total.saturating_sub(recovered);
         if recovered > 0 || cfg.verbose {
             eprintln!(
-                "DNS verification pass: recovered {recovered}, confirmed {confirmed_nx} genuine NXDOMAIN / non-public."
+                "DNS verification pass: recovered {recovered}, {unresolved} still unresolved."
             );
         }
     }
@@ -352,7 +439,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
     let promoted = promote_ip_only_records_from_certs(
         records,
         &semaphore,
-        &pacer,
+        dns,
         &crypto_provider,
         &webpki_verifier,
         cfg.timeout,
@@ -387,6 +474,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig) 
 pub async fn resolve_front_door_origins(
     fd_routes: &mut [FrontDoorRouteRecord],
     cfg: OriginDnsConfig,
+    dns: &Arc<RunDns>,
 ) {
     if fd_routes.is_empty() {
         return;
@@ -430,31 +518,27 @@ pub async fn resolve_front_door_origins(
     if cfg.verbose {
         eprintln!(
             "[origin-dns] Resolving {unique_count} unique Front Door origin hostname(s) (concurrency={}, dns_qps={})...",
-            cfg.concurrency, cfg.dns_qps
+            cfg.concurrency, dns.qps
         );
     }
 
-    let pacer = Arc::new(DnsPacer::new(cfg.dns_qps));
     let semaphore = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
     let mut tasks = JoinSet::new();
 
     for host in unique_hosts {
         let sem = Arc::clone(&semaphore);
-        let pacer = Arc::clone(&pacer);
+        let dns = Arc::clone(dns);
         tasks.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-            let res = resolve_with_pacing_and_retry(&host, 443, &pacer, false).await;
-            let ts = current_utc_iso8601();
-            (host, res, ts)
+            let res = dns.lookup(&host, false).await;
+            (host, res, current_utc_iso8601())
         });
     }
 
-    let mut outcomes: HashMap<String, (Result<Vec<String>, String>, String)> =
-        HashMap::with_capacity(unique_count);
+    let mut outcomes = HashMap::with_capacity(unique_count);
     while let Some(joined) = tasks.join_next().await {
         if let Ok((host, res, ts)) = joined {
-            let mapped = res.map(|addrs| dedup_resolved_ips(&addrs));
-            outcomes.insert(host, (mapped, ts));
+            outcomes.insert(host, (res, ts));
         }
     }
 
@@ -466,7 +550,7 @@ pub async fn resolve_front_door_origins(
         .map(|(h, _)| h.clone())
         .collect();
     if !failed_hosts.is_empty() {
-        let recovery_qps = DNS_RECOVERY_QPS.min(cfg.dns_qps.max(1));
+        let recovery_qps = DNS_RECOVERY_QPS.min(dns.qps);
         if cfg.verbose {
             eprintln!(
                 "[origin-dns] Waiting {}s then verifying {} unresolved origin(s) via public DNS at {recovery_qps} qps...",
@@ -476,23 +560,20 @@ pub async fn resolve_front_door_origins(
         }
         tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
 
-        let recovery_pacer = Arc::new(DnsPacer::new(recovery_qps));
         let mut recovery_tasks = JoinSet::new();
         for host in failed_hosts {
             let sem = Arc::clone(&semaphore);
-            let pacer = Arc::clone(&recovery_pacer);
+            let dns = Arc::clone(dns);
             recovery_tasks.spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-                let res = resolve_with_pacing_and_retry(&host, 443, &pacer, true).await;
-                let ts = current_utc_iso8601();
-                (host, res, ts)
+                let res = dns.lookup(&host, true).await;
+                (host, res, current_utc_iso8601())
             });
         }
 
         while let Some(joined) = recovery_tasks.join_next().await {
             if let Ok((host, res, ts)) = joined {
-                let mapped = res.map(|addrs| dedup_resolved_ips(&addrs));
-                outcomes.insert(host, (mapped, ts));
+                outcomes.insert(host, (res, ts));
             }
         }
     }
@@ -514,8 +595,9 @@ pub async fn resolve_front_door_origins(
         if let Some((res, ts)) = outcomes.get(host) {
             row.resolved_at_utc = Some(ts.clone());
             match res {
-                Ok(ips) => {
-                    row.origin_ip = Some(ips.join(", "));
+                Ok(lookup) => {
+                    row.resolved_at_utc = Some(lookup.resolved_at.clone());
+                    row.origin_ip = Some(dedup_resolved_ips(&lookup.ips).join(", "));
                     row.origin_resolution_status =
                         with_private_link_note("Resolved", row.private_link_note.as_deref());
                 }
@@ -535,10 +617,10 @@ pub async fn resolve_front_door_origins(
     );
 }
 
-fn dedup_resolved_ips(addrs: &[SocketAddr]) -> Vec<String> {
+fn dedup_resolved_ips(addrs: &[IpAddr]) -> Vec<String> {
     let mut ips: Vec<(u8, String)> = addrs
         .iter()
-        .map(|a| (if a.is_ipv4() { 0 } else { 1 }, a.ip().to_string()))
+        .map(|a| (if a.is_ipv4() { 0 } else { 1 }, a.to_string()))
         .collect();
     ips.sort();
     ips.dedup();
@@ -547,13 +629,10 @@ fn dedup_resolved_ips(addrs: &[SocketAddr]) -> Vec<String> {
 
 fn classify_origin_dns_error(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("nxdomain")
-        || lower.contains("no addresses")
-        || lower.contains("no such host")
-        || lower.contains("not known")
-        || lower.contains("11001")
-    {
+    if lower.contains("nxdomain") {
         "Unresolved (NXDOMAIN)".to_owned()
+    } else if lower.contains("no public a or aaaa records") {
+        "Unresolved (No A/AAAA records)".to_owned()
     } else if lower.contains("timed out") {
         "Unresolved (Timeout)".to_owned()
     } else {
@@ -582,7 +661,7 @@ fn current_utc_iso8601() -> String {
 async fn promote_ip_only_records_from_certs(
     records: &mut [ExposureRecord],
     semaphore: &Arc<Semaphore>,
-    pacer: &Arc<DnsPacer>,
+    dns: &Arc<RunDns>,
     crypto_provider: &Arc<CryptoProvider>,
     webpki_verifier: &Arc<WebPkiServerVerifier>,
     timeout: Duration,
@@ -634,12 +713,12 @@ async fn promote_ip_only_records_from_certs(
     let mut tasks = JoinSet::new();
     for key in reverify_targets {
         let sem = Arc::clone(semaphore);
-        let pacer = Arc::clone(pacer);
+        let dns = Arc::clone(dns);
         let provider = Arc::clone(crypto_provider);
         let verifier = Arc::clone(webpki_verifier);
         tasks.spawn(async move {
             let _permit = sem.acquire_owned().await.expect("semaphore never closed");
-            let res = probe_one(&key, &pacer, provider, verifier, timeout, false).await;
+            let res = probe_one(&key, &dns, provider, verifier, timeout, false).await;
             (key, res)
         });
     }
@@ -844,19 +923,14 @@ fn is_known_implicit_tls_port(port: u16, resource_type: &str) -> bool {
 
 async fn resolve_with_pacing_and_retry(
     host: &str,
-    port: u16,
     pacer: &DnsPacer,
     recovery_mode: bool,
-) -> Result<Vec<SocketAddr>, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    // In recovery mode, first verify directly via UDP A-record query against public recursive DNS
+) -> Result<Vec<IpAddr>, String> {
+    // In recovery mode, first verify directly via UDP A/AAAA queries against public recursive DNS
     // (`1.1.1.1`, `8.8.8.8`). This bypasses local router DNS caps and Windows Dnscache negative
     // caching, and returns the exact RFC 1035 RCODE so only genuine NXDOMAIN stays `DNS Not Found`.
     if recovery_mode {
-        match resolve_via_public_udp_dns(host, port, pacer).await {
+        match resolve_via_public_udp_dns(host, pacer).await {
             PublicDnsOutcome::Resolved(addrs) => return Ok(addrs),
             PublicDnsOutcome::AuthoritativeNotFound(msg) => return Err(msg),
             PublicDnsOutcome::Unavailable => {
@@ -870,10 +944,10 @@ async fn resolve_with_pacing_and_retry(
         pacer.acquire_slot().await;
 
         let lookup =
-            tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, port))).await;
+            tokio::time::timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host((host, 0))).await;
         let (err_msg, is_nxdomain) = match lookup {
             Ok(Ok(addrs)) => {
-                let mut list: Vec<SocketAddr> = addrs.collect();
+                let mut list: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
                 if !list.is_empty() {
                     // Prefer IPv4 first to avoid slow IPv6 connect timeouts on IPv4-only networks.
                     list.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
@@ -903,65 +977,24 @@ async fn resolve_with_pacing_and_retry(
 
 #[derive(Debug, PartialEq, Eq)]
 enum PublicDnsOutcome {
-    Resolved(Vec<SocketAddr>),
+    Resolved(Vec<IpAddr>),
     AuthoritativeNotFound(String),
     Unavailable,
 }
 
 /// Performs a lightweight RFC 1035 UDP `A`-record lookup against `1.1.1.1:53` and `8.8.8.8:53`
 /// with retries on transient errors (`SERVFAIL`, `REFUSED`, or packet loss).
-async fn resolve_via_public_udp_dns(
-    host: &str,
-    port: u16,
-    pacer: &DnsPacer,
-) -> PublicDnsOutcome {
-    let mut saw_authoritative_nx = false;
-
+async fn resolve_via_public_udp_dns(host: &str, pacer: &DnsPacer) -> PublicDnsOutcome {
     for backoff_ms in [Some(DNS_RETRY_BACKOFFS_MS[0]), Some(DNS_RETRY_BACKOFFS_MS[1]), None] {
         for &server in &PUBLIC_DNS_SERVERS {
-            pacer.acquire_slot().await;
-            let tx_id = DNS_TX_ID.fetch_add(1, Ordering::Relaxed);
-            let Some(query) = build_dns_a_query(tx_id, host) else {
-                return PublicDnsOutcome::AuthoritativeNotFound("Invalid DNS hostname".to_owned());
-            };
-
-            let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-                return PublicDnsOutcome::Unavailable;
-            };
-            if sock.send_to(&query, server).await.is_err() {
-                continue;
-            }
-
-            let mut buf = [0u8; 1500];
-            let recv = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await;
-            let Ok(Ok((len, _))) = recv else {
-                continue;
-            };
-
-            match parse_dns_a_response(&buf[..len], tx_id) {
-                DnsPacketResult::Addresses(ips) if !ips.is_empty() => {
-                    return PublicDnsOutcome::Resolved(
-                        ips.into_iter()
-                            .map(|ip| SocketAddr::new(IpAddr::V4(ip), port))
-                            .collect(),
-                    );
-                }
-                DnsPacketResult::NxDomain | DnsPacketResult::Addresses(_) => {
-                    // Authoritative NXDOMAIN (RCODE 3) or NOERROR with zero A records.
-                    saw_authoritative_nx = true;
-                    break;
-                }
-                DnsPacketResult::TransientError => {
-                    // SERVFAIL / REFUSED / truncated -> try the backup public resolver.
-                    continue;
-                }
-            }
-        }
-
-        if saw_authoritative_nx {
-            return PublicDnsOutcome::AuthoritativeNotFound(
-                "NXDOMAIN / no public A record (verified via public DNS)".to_owned(),
+            let (a, aaaa) = tokio::join!(
+                query_public_dns(host, server, 1, pacer),
+                query_public_dns(host, server, 28, pacer),
             );
+            let outcome = combine_address_answers(a, aaaa);
+            if outcome != PublicDnsOutcome::Unavailable {
+                return outcome;
+            }
         }
         if let Some(ms) = backoff_ms {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -971,15 +1004,60 @@ async fn resolve_via_public_udp_dns(
     PublicDnsOutcome::Unavailable
 }
 
+async fn query_public_dns(
+    host: &str,
+    server: SocketAddr,
+    qtype: u16,
+    pacer: &DnsPacer,
+) -> DnsPacketResult {
+    let tx_id = DNS_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let Some(query) = build_dns_query(tx_id, host, qtype) else {
+        return DnsPacketResult::TransientError;
+    };
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
+        return DnsPacketResult::TransientError;
+    };
+    pacer.acquire_slot().await;
+    if sock.connect(server).await.is_err() || sock.send(&query).await.is_err() {
+        return DnsPacketResult::TransientError;
+    }
+    let mut buf = [0u8; 1500];
+    match tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await {
+        Ok(Ok(len)) => parse_dns_response(&buf[..len], tx_id, qtype),
+        _ => DnsPacketResult::TransientError,
+    }
+}
+
+fn combine_address_answers(a: DnsPacketResult, aaaa: DnsPacketResult) -> PublicDnsOutcome {
+    let both_answered = matches!(a, DnsPacketResult::Addresses(_))
+        && matches!(aaaa, DnsPacketResult::Addresses(_));
+    let nx = matches!(a, DnsPacketResult::NxDomain) || matches!(aaaa, DnsPacketResult::NxDomain);
+    let mut ips = Vec::new();
+    for answer in [a, aaaa] {
+        if let DnsPacketResult::Addresses(addresses) = answer {
+            ips.extend(addresses);
+        }
+    }
+    if !ips.is_empty() {
+        PublicDnsOutcome::Resolved(ips)
+    } else if nx {
+        PublicDnsOutcome::AuthoritativeNotFound("NXDOMAIN (verified via public DNS)".to_owned())
+    } else if both_answered {
+        PublicDnsOutcome::AuthoritativeNotFound("No public A or AAAA records".to_owned())
+    } else {
+        PublicDnsOutcome::Unavailable
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DnsPacketResult {
-    Addresses(Vec<Ipv4Addr>),
+    Addresses(Vec<IpAddr>),
     NxDomain,
     TransientError,
 }
 
-/// Encodes a standard RFC 1035 recursive `IN A` query packet for `host`.
-fn build_dns_a_query(tx_id: u16, host: &str) -> Option<Vec<u8>> {
+/// Encodes a recursive IN A or AAAA query packet for `host`.
+fn build_dns_query(tx_id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     let trimmed = host.trim().trim_end_matches('.');
     if trimmed.is_empty() || trimmed.len() > 253 {
         return None;
@@ -999,13 +1077,12 @@ fn build_dns_a_query(tx_id: u16, host: &str) -> Option<Vec<u8>> {
         pkt.extend_from_slice(label.as_bytes());
     }
     pkt.push(0); // Root label terminator
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&qtype.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
     Some(pkt)
 }
 
-/// Parses an RFC 1035 DNS response, extracting all `IN A` IPv4 addresses or the response status.
-fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> DnsPacketResult {
+fn parse_dns_response(buf: &[u8], expected_tx_id: u16, qtype: u16) -> DnsPacketResult {
     if buf.len() < 12 {
         return DnsPacketResult::TransientError;
     }
@@ -1054,13 +1131,14 @@ fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> DnsPacketResult {
         if rdata_end > buf.len() {
             return DnsPacketResult::TransientError;
         }
-        if rtype == 1 && rclass == 1 && rdlength == 4 {
-            ips.push(Ipv4Addr::new(
-                buf[rdata_start],
-                buf[rdata_start + 1],
-                buf[rdata_start + 2],
-                buf[rdata_start + 3],
-            ));
+        if rclass == 1 && rtype == qtype {
+            match (qtype, &buf[rdata_start..rdata_end]) {
+                (1, &[a, b, c, d]) => ips.push(Ipv4Addr::new(a, b, c, d).into()),
+                (28, data) if let Ok(octets) = <[u8; 16]>::try_from(data) => {
+                    ips.push(Ipv6Addr::from(octets).into());
+                }
+                _ => {}
+            }
         }
         offset = rdata_end;
     }
@@ -1090,7 +1168,7 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
 
 async fn probe_one(
     key: &ProbeKey,
-    pacer: &DnsPacer,
+    dns: &RunDns,
     crypto_provider: Arc<CryptoProvider>,
     webpki_verifier: Arc<WebPkiServerVerifier>,
     timeout: Duration,
@@ -1106,21 +1184,22 @@ async fn probe_one(
         }
     };
 
-    let addrs = match resolve_with_pacing_and_retry(
-        &key.connect_host,
-        target_port,
-        pacer,
-        retry_nxdomain_fully,
-    )
-    .await
-    {
-        Ok(addrs) => addrs,
-        Err(err) => {
-            return TlsProbeResult {
-                status: "DNS Not Found".to_owned(),
-                details: Some(err),
-                ..Default::default()
-            };
+    let addrs: Vec<_> = if let Ok(ip) = key.connect_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, target_port)]
+    } else {
+        match dns.lookup(&key.connect_host, retry_nxdomain_fully).await {
+            Ok(lookup) => lookup
+                .ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, target_port))
+                .collect(),
+            Err(err) => {
+                return TlsProbeResult {
+                    status: "DNS Not Found".to_owned(),
+                    details: Some(err),
+                    ..Default::default()
+                };
+            }
         }
     };
     let resolved_ips: Vec<String> = addrs
@@ -1552,7 +1631,7 @@ mod tests {
 
     #[test]
     fn encodes_and_parses_rfc1035_dns_a_packets() {
-        let query = build_dns_a_query(0x1234, "app.contoso.com").unwrap();
+        let query = build_dns_query(0x1234, "app.contoso.com", 1).unwrap();
         assert_eq!(&query[0..2], &[0x12, 0x34]);
 
         // Craft a valid response with a compressed pointer answer -> 198.51.100.42.
@@ -1570,15 +1649,94 @@ mod tests {
             198, 51, 100, 42,
         ]);
         assert_eq!(
-            parse_dns_a_response(&resp, 0x1234),
-            DnsPacketResult::Addresses(vec![Ipv4Addr::new(198, 51, 100, 42)])
+            parse_dns_response(&resp, 0x1234, 1),
+            DnsPacketResult::Addresses(vec![Ipv4Addr::new(198, 51, 100, 42).into()])
         );
 
         // Craft an NXDOMAIN response (RCODE = 3).
         let mut nx = query;
         nx[2] = 0x81;
         nx[3] = 0x83;
-        assert_eq!(parse_dns_a_response(&nx, 0x1234), DnsPacketResult::NxDomain);
+        assert_eq!(parse_dns_response(&nx, 0x1234, 1), DnsPacketResult::NxDomain);
+    }
+
+    #[test]
+    fn public_dns_recovers_ipv6_only_and_distinguishes_empty_answers() {
+        let ipv6: Ipv6Addr = "2001:db8::42".parse().unwrap();
+        let mut answer = build_dns_query(42, "ipv6.example", 28).unwrap();
+        answer[2..4].copy_from_slice(&[0x81, 0x80]);
+        answer[7] = 1;
+        answer.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+        answer.extend_from_slice(&ipv6.octets());
+        let no_data = || DnsPacketResult::Addresses(vec![]);
+        assert_eq!(
+            combine_address_answers(no_data(), parse_dns_response(&answer, 42, 28)),
+            PublicDnsOutcome::Resolved(vec![ipv6.into()])
+        );
+        assert_eq!(
+            combine_address_answers(no_data(), DnsPacketResult::TransientError),
+            PublicDnsOutcome::Unavailable
+        );
+        assert_eq!(
+            combine_address_answers(no_data(), no_data()),
+            PublicDnsOutcome::AuthoritativeNotFound("No public A or AAAA records".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn shares_in_flight_dns_results_and_retries_failures() {
+        let dns = RunDns::new(75);
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (first, second) = tokio::join!(
+            dns.lookup_with("Example.test", || async {
+                tokio::task::yield_now().await;
+                Ok(vec![ip])
+            }),
+            dns.lookup_with("example.test", || async { panic!("duplicate lookup") }),
+        );
+        assert_eq!(first.unwrap().ips, vec![ip]);
+        assert_eq!(second.unwrap().ips, vec![ip]);
+        assert!(dns.lookup_with("retry.test", || async { Err("temporary".to_owned()) }).await.is_err());
+        assert_eq!(
+            dns.lookup_with("retry.test", || async { Ok(vec![ip]) }).await.unwrap().ips,
+            vec![ip]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "controlled DNS throughput benchmark"]
+    async fn benchmark_dns_reuse() {
+        const HOSTS: usize = 32;
+        for cached in [false, true] {
+            let dns = Arc::new(RunDns::new(75));
+            let mut retained = Vec::new();
+            let started = Instant::now();
+            // Two probes per host in stage 1, one origin resolution per host in stage 2.
+            for copies in [2, 1] {
+                let mut tasks = JoinSet::new();
+                for n in 0..HOSTS {
+                    for _ in 0..copies {
+                        let dns = Arc::clone(&dns);
+                        tasks.spawn(async move {
+                            let resolve = || resolve_with_pacing_and_retry("localhost", &dns.normal, false);
+                            if cached {
+                                dns.lookup_with(&format!("host{n}.test"), resolve).await.unwrap().ips
+                            } else {
+                                resolve().await.unwrap()
+                            }
+                        });
+                    }
+                }
+                while let Some(joined) = tasks.join_next().await {
+                    retained.push(joined.unwrap());
+                }
+            }
+            assert_eq!(retained.len(), 3 * HOSTS);
+            assert!(retained.iter().all(|ips| !ips.is_empty() && *ips == retained[0]));
+            let attempts = dns.normal.attempts.load(Ordering::Relaxed);
+            assert_eq!(attempts, if cached { HOSTS } else { 3 * HOSTS });
+            eprintln!("cached={cached} attempts={attempts} elapsed={:.3}s", started.elapsed().as_secs_f64());
+        }
     }
 
     #[tokio::test]
@@ -1640,10 +1798,10 @@ mod tests {
             &mut routes,
             OriginDnsConfig {
                 concurrency: 4,
-                dns_qps: 50,
                 skip_dns: false,
                 verbose: false,
             },
+            &Arc::new(RunDns::new(50)),
         )
         .await;
 

@@ -68,8 +68,8 @@ pub struct EnumerationOutput {
 
 /// Runs all public IP / FQDN exposure enumerators across the discovered subscriptions.
 ///
-/// - Phase 1a runs fast Azure Resource Graph queries concurrently while starting DNS + Front Door ARM fan-out.
-/// - Phase 1b runs targeted NSG rule queries and concurrent PaaS ARM firewall/access-restriction checks.
+/// - Runs concurrent discovery branches; each starts its dependent ARM calls as soon as its ARG data arrives.
+/// - Looks up NSG rules once the Public IP, Application Gateway, and PaaS discovery rows are available.
 /// - Phase 2 correlates DNS, Front Door origins, NSGs, firewalls, Traffic Manager, Application Gateways,
 ///   PaaS services, and Direct Public IPs in memory, skipping firewalled/private-only resources and
 ///   emitting raw Public IPs strictly as fallback when no FQDN can be resolved.
@@ -82,40 +82,58 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
         });
     }
 
-    // Phase 1a: Run all fast ARG queries concurrently (plus tiny DNS zone fetch).
+    let front_door = async {
+        let rows = front_door::fetch_front_door_arg_data(ctx).await?;
+        Ok(front_door::fetch_front_door_arm_details(ctx, rows).await)
+    };
+    let (firewall_tx, firewall_rx) = tokio::sync::oneshot::channel();
+    let paas = async {
+        let (web, data) = paas::fetch_paas_rows(ctx).await?;
+        let targets = paas::collect_arm_firewall_targets(&web, &data);
+        firewall_tx
+            .send(targets)
+            .map_err(|_| std::io::Error::other("PaaS firewall worker stopped"))?;
+        Ok((web, data))
+    };
+    let public_ips = async {
+        let mut data = public_ip::fetch_public_ip_data(ctx).await?;
+        public_ip::fetch_lb_backend_nics(ctx, &mut data).await?;
+        Ok(data)
+    };
+    let network = async {
+        let (pip_data, appgw_rows, (paas_web_rows, paas_data_rows), subnet_to_nsg) =
+            tokio::try_join!(
+                public_ips,
+                app_gateway::fetch_app_gateways(ctx),
+                paas,
+                firewall::fetch_subnet_nsg_map(ctx),
+            )?;
+        let mut needed_nsgs = HashSet::new();
+        public_ip::collect_needed_nsg_ids(&pip_data, &subnet_to_nsg, &mut needed_nsgs);
+        app_gateway::collect_needed_nsg_ids(&appgw_rows, &subnet_to_nsg, &mut needed_nsgs);
+        paas::collect_needed_nsg_ids(&paas_web_rows, &subnet_to_nsg, &mut needed_nsgs);
+        let nsg_index = firewall::fetch_nsg_index(ctx, subnet_to_nsg, &needed_nsgs).await?;
+        Ok((pip_data, appgw_rows, paas_web_rows, paas_data_rows, nsg_index))
+    };
+    let paas_firewalls = async {
+        let targets = firewall_rx
+            .await
+            .map_err(|_| std::io::Error::other("PaaS firewall target discovery stopped"))?;
+        Ok(firewall::check_arm_firewalls(Arc::clone(&ctx.client), targets).await)
+    };
     let (
         dns_index,
-        fd_arg_data,
-        mut pip_data,
-        appgw_rows,
-        (paas_web_rows, paas_data_rows),
-        subnet_to_nsg,
+        fd_raw,
+        (pip_data, appgw_rows, paas_web_rows, paas_data_rows, nsg_index),
+        firewall_decisions,
     ) = tokio::try_join!(
+        // Poll discovery first so its original error wins over the closed channel.
+        biased;
         dns::build_dns_index(Arc::clone(&ctx.client), &ctx.subscription_ids),
-        front_door::fetch_front_door_arg_data(ctx),
-        public_ip::fetch_public_ip_data(ctx),
-        app_gateway::fetch_app_gateways(ctx),
-        paas::fetch_paas_rows(ctx),
-        firewall::fetch_subnet_nsg_map(ctx),
+        front_door,
+        network,
+        paas_firewalls,
     )?;
-
-    // Fetch customer-visible Load Balancer backend NICs (tiny targeted ARG query) before collecting NSGs.
-    public_ip::fetch_lb_backend_nics(ctx, &mut pip_data).await?;
-
-    // Phase 1b: Overlap ALL ARM subresource fan-outs (Front Door details + PaaS firewall checks)
-    // with the targeted NSG rule lookup in parallel.
-    let mut needed_nsgs = HashSet::new();
-    public_ip::collect_needed_nsg_ids(&pip_data, &subnet_to_nsg, &mut needed_nsgs);
-    app_gateway::collect_needed_nsg_ids(&appgw_rows, &subnet_to_nsg, &mut needed_nsgs);
-    paas::collect_needed_nsg_ids(&paas_web_rows, &subnet_to_nsg, &mut needed_nsgs);
-    let arm_fw_targets = paas::collect_arm_firewall_targets(&paas_web_rows, &paas_data_rows);
-
-    let (fd_raw, nsg_index_res, firewall_decisions) = tokio::join!(
-        front_door::fetch_front_door_arm_details(ctx, fd_arg_data),
-        firewall::fetch_nsg_index(ctx, subnet_to_nsg, &needed_nsgs),
-        firewall::check_arm_firewalls(Arc::clone(&ctx.client), arm_fw_targets),
-    );
-    let nsg_index = nsg_index_res?;
 
     // Phase 2: In-memory correlation, firewall filtering, and FQDN-first resolution.
     let fd = front_door::process_front_doors(ctx, fd_raw, &dns_index);
