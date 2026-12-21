@@ -1,24 +1,35 @@
 //! Azure subscription discovery and tenant/subscription filtering via ARM REST.
+//!
+//! One paged `GET /subscriptions` call lists every subscription the signed-in identity can see
+//! (including thousands in large tenants; pagination via `nextLink` is handled by
+//! [`ArmClient::get_all_pages`]). Filtering to enabled / tenant / requested subscriptions then
+//! happens locally.
 
 use serde::Deserialize;
 
 use crate::azure::ArmClient;
 use crate::error::Result;
 
+/// ARM path (with API version) of the subscription list endpoint.
 const SUBSCRIPTIONS_API_PATH: &str = "/subscriptions?api-version=2022-12-01";
 
 /// An Azure subscription returned by the ARM Subscriptions API.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subscription {
+    /// Subscription GUID.
     pub subscription_id: String,
+    /// Friendly name shown in the portal.
     pub display_name: String,
+    /// Lifecycle state (`Enabled`, `Disabled`, `Warned`, `PastDue`, `Deleted`).
     pub state: String,
+    /// Entra tenant that owns the subscription; absent in some responses.
     #[serde(default)]
     pub tenant_id: Option<String>,
 }
 
 impl Subscription {
+    /// Only `Enabled` subscriptions can be queried; the comparison ignores case.
     pub fn is_enabled(&self) -> bool {
         self.state.eq_ignore_ascii_case("Enabled")
     }
@@ -39,6 +50,9 @@ pub async fn list_enabled_subscriptions(
     ))
 }
 
+/// Keeps enabled subscriptions that belong to `tenant_id_filter` (when given; subscriptions without
+/// a tenant ID are dropped in that case) and, when `subscription_filter` is non-empty, whose ID is
+/// listed there. All ID comparisons are case-insensitive. The original order is preserved.
 fn filter_subscriptions(
     subscriptions: Vec<Subscription>,
     tenant_id_filter: Option<&str>,
@@ -94,8 +108,7 @@ mod tests {
             vec!["sub-1", "sub-4"]
         );
 
-        let specific =
-            filter_subscriptions(input, Some("tenant-a"), &["SUB-4".to_owned()]);
+        let specific = filter_subscriptions(input, Some("tenant-a"), &["SUB-4".to_owned()]);
         assert_eq!(
             specific
                 .iter()

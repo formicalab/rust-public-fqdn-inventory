@@ -28,8 +28,9 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
     (Classic rulesEngines when ARG omits them)
   • PaaS firewalls not in ARG: Web App / Slot config/web, SQL/Synapse/PG/MySQL/Redis
     firewallRules, Service Bus/Event Hubs/Relay networkRuleSets/default
+    (bounded to 1,024 live tasks; duplicate resource IDs are checked once)
   • Targeted ARG lookup for ONLY the NSGs attached to public NICs, LB backend NICs,
-    AppGWs, and External APIM
+    AppGWs, and External APIM (`id in~ (...)` chunks run 4 at a time)
        │
        ▼
  Phase 2 — In-Memory Correlation, Firewall Filtering & FQDN-First Resolution
@@ -41,7 +42,8 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
        │
        ▼
  Phase 3 — High-Parallelism TLS & Non-443 TCP Reachability Probing
-  • Deduplicates unique targets; smooth DNS rate pacer (--dns-qps) + retry/backoff
+  • Deduplicates unique targets; smooth DNS rate pacer (--dns-qps, A-only lookups) + retry/backoff
+  • Bounded worker pool (`--tls-concurrency` tasks alive at any time, however many targets)
   • Implicit-TLS ports (443, Redis 6380, Redis Enterprise 10000, Cosmos Mongo 10255,
     Service Fabric 19080, alt-HTTPS 8443/4443/9443): full TLS + X.509 cert chain capture
   • Other non-443 TCP ports (SQL 1433, PostgreSQL 5432, MySQL 3306, SSH, etc.):
@@ -53,20 +55,44 @@ The tool is engineered for high throughput across large Azure tenants (hundreds 
     reply (while keeping open default PaaS hostnames like *.azurewebsites.net)
        │
        ▼
- Phase 4 — Front Door Origin DNS (skippable with --skip-origin-dns)
+ Phase 4 — Front Door Origin DNS, Application Gateway Chain & Destinations (DNS skippable with --skip-origin-dns)
   • Resolves every unique Front Door origin hostname (shared DNS pacer + public-DNS recovery pass)
   • Literal-IP origins are reported as `Direct IP` without a lookup
+  • Origins that are Application Gateway public frontends: the gateway is read via ARM
+    (bounded, concurrent) and the request Front Door would send is replayed against it
+    (listener → rule/path map → backend pool), then pool FQDNs are resolved too
+  • Optional (--backend-health): backend health of those gateways, queried concurrently
+  • Classifies where every chain finally lands: tenant resource (+ resource ID), Azure outside
+    the inventory, private network, AWS / Google Cloud / ... (reverse DNS), or external
        │
        ▼
  Structured Output (`.xlsx` multi-sheet workbook with frozen-header Tables + Summary,
  or `csv` with an optional companion `--fd-routes-csv`); diagnostics & timings on stderr
 ```
 
+### Source Layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `src/main.rs` | CLI entry point and pipeline orchestration (auth → enumerate → probe → origin DNS → Application Gateway chain → destinations → output), CSV writer, run summary |
+| `src/cli.rs`, `src/auth.rs`, `src/error.rs` | `clap` arguments, cached ARM bearer-token provider, error type |
+| `src/azure/` | ARM client (retry/backoff/throttling, long-running operations), Resource Graph pager, subscription discovery |
+| `src/columns.rs` | **Single definition** of the `Public Exposure`, `Front Door Routing` and `Ingress Destinations` columns (Excel header, CSV header, width, record → cell mapping) shared by the Excel and CSV writers, so they cannot drift apart; also composes the one-line `Ingress Chain` summary |
+| `src/model.rs` | Domain types: `ExposureRecord`, `FrontDoorRouteRecord`, `AppGwChain`, `TlsProbeResult` |
+| `src/enumerators/` | One module per resource family (`front_door`, `app_gateway`, `public_ip`, `firewall` (NSG/PaaS ACL evaluation), `paas`, `dns`) plus `appgw_chain` (Front Door → Application Gateway → backend replay), `appgw_health` (opt-in backend health) and `mod.rs` (phase orchestration) |
+| `src/destination.rs` | Final-destination classification (tenant inventory, private-IP owners, Azure IP ranges, reverse DNS) and the per-FQDN `Ingress Destinations` summary |
+| `src/tls.rs` | Paced DNS resolver (A-only OS lookups, public-DNS recovery, reverse lookups), TLS/TCP probing, certificate chain extraction, Front Door origin / Application Gateway backend DNS |
+| `src/pool.rs` | Bounded-concurrency helpers shared by every fan-out stage |
+| `src/excel.rs` | `.xlsx` workbook (tables, status formats, Summary sheet) |
+
 ### Key Design Choices
 - **Windows-friendly native TLS & static CRT**: ARM/ARG REST calls use `reqwest` with Windows `native-tls`, and TLS:443 probing uses `tokio-rustls` + `ring` + `webpki-roots` + `x509-parser` (no CMake/NASM/AWS-LC C build required).
-- **Zero redundant CLI auth calls**: [`TokenProvider`](./src/auth.rs) caches the ARM bearer token in memory behind a `RwLock` and refreshes it 5 minutes before expiry.
-- **Throttling resilience**: [`ArmClient`](./src/azure/mod.rs) honors `429`/`408`/`5xx`, `Retry-After`, and Azure Resource Graph's `x-ms-user-quota-resets-after` (`HH:MM:SS`) header with jittered exponential backoff.
-- **Run-scoped DNS reuse and paced recovery**: TLS probing and Front Door origin resolution share successful and in-flight DNS lookups by hostname, even when the ports differ. Failures remain eligible for retry. The normal pace is `75` lookups/sec by default; after a quiet window, unresolved names are checked with UDP `A` and `AAAA` queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`) at up to `40` queries/sec (never above `--dns-qps`). Recovery distinguishes NXDOMAIN from having neither address record and falls back to the OS resolver if public DNS cannot give a usable result.
+- **Zero redundant CLI auth calls**: [`TokenProvider`](./src/auth.rs) caches the ARM bearer token in memory behind a `RwLock` and refreshes it 5 minutes before expiry (single-flight, so concurrent callers share one refresh).
+- **Throttling resilience**: [`ArmClient`](./src/azure/mod.rs) honors `429`/`408`/`5xx`, `Retry-After`, and Azure Resource Graph's `x-ms-user-quota-resets-after` (`HH:MM:SS`) header with exponential backoff and per-call jitter (concurrent workers no longer retry in lock-step). Connection resets while sending a request or reading a response body are retried too.
+- **Run-scoped DNS reuse, A-only lookups and paced recovery**: TLS probing, Front Door origin resolution and Application Gateway backend resolution share successful and in-flight DNS lookups by hostname, even when the ports differ. Failures remain eligible for retry. Primary lookups ask the OS resolver for IPv4 (`A`) records only (via `getaddrinfo` with an `AF_INET` hint), so one lookup is **one query on the wire**; this is why the default pace is `150` lookups/sec, the same wire rate as the former 75 dual-stack lookups at twice the throughput. A name that exists but has no `A` record is retried once without the family restriction, so IPv6-only hosts are still found. After a quiet window, unresolved names are checked with UDP queries against public recursive DNS (`1.1.1.1` / `8.8.8.8`) at up to `40` queries/sec (never above `--dns-qps`): `A` first, `AAAA` only when `A` came back empty. Recovery distinguishes NXDOMAIN from having neither address record and falls back to the OS resolver if public DNS cannot give a usable result.
+- **Bounded concurrency everywhere**: fan-out stages (TLS probes, DNS batches, cert-SAN re-verification, ARM firewall checks, Application Gateway / NIC fetches, chunked ARG `id in~` lookups) use bounded worker pools, so memory and task counts stay flat for tens of thousands of targets. Every HTTP request additionally passes through the shared `--concurrency` semaphore in `ArmClient`.
+- **Compute once, reuse**: Front Door rule conditions/actions are compiled once per rule (not once per route × FQDN × rule); NSG rules are stored inbound-only and priority-sorted with verdicts cached per NSG; Application Gateway replays are memoized per (frontend, host header, origin ports, route patterns); Front Door row de-duplication hashes borrowed fields instead of allocating lowercase keys.
+- **Deterministic output**: rows are sorted/de-duplicated with stable keys, and a gateway's public frontends are processed in ARM configuration order (not hash order), so repeated runs on the same tenant produce the same rows.
 
 Use `--verbose` to see DNS attempt and reuse counts and total elapsed time. To measure DNS reuse without Azure credentials or external DNS, run `cargo test --release --locked benchmark_dns_reuse -- --ignored --nocapture`. This compares cached and uncached lookup scheduling on a fixed loopback workload; it does not measure tenant scan time.
 
@@ -140,12 +166,13 @@ Every enumerator attempts all available FQDN sources (service hostnames, custom 
 
 Output rows are sorted case-insensitively by **Subscription → Resource Group → Resource Kind** (then resource name and endpoint).
 
-When exporting to **Excel (`.xlsx`)**, the workbook contains three sheets:
+When exporting to **Excel (`.xlsx`)**, the workbook contains four sheets:
 - **`Public Exposure`**: A native Excel Table (`PublicExposureTable`) with AutoFilter dropdowns on all 22 columns, frozen first header row, and color-coded `TLS Status` & `Days to Expiry` cells.
-- **`Front Door Routing`**: A native Excel Table (`FrontDoorRoutingTable`, 21 columns) that mirrors how the Azure Portal matches a request: `FQDN` + `Patterns` + `Accepted Protocols` select a `Route`, whose default origin group can be replaced by Rule Sets. Covers Standard/Premium and non-migrated Classic profiles, default `*.azurefd.net` domains, and unrouted/dangling FQDNs (see [Front Door Routing columns](#front-door-routing-columns)).
-- **`Summary`**: Executive overview tables (Totals, **By Resource Type** showing `FQDNs`, `IP Only`, and `Total Records` sorted descending by FQDNs owned, **By TLS / Reachability Status**, and **Front Door Routing Summary**).
+- **`Front Door Routing`**: A native Excel Table (`FrontDoorRoutingTable`, 38 columns) that mirrors how the Azure Portal matches a request: `FQDN` + `Patterns` + `Accepted Protocols` select a `Route`, whose default origin group can be replaced by Rule Sets. Covers Standard/Premium and non-migrated Classic profiles, default `*.azurefd.net` domains, and unrouted/dangling FQDNs, and follows origins through Application Gateways to their final backends (see [Front Door Routing columns](#front-door-routing-columns)).
+- **`Ingress Destinations`**: A native Excel Table (`IngressDestinationsTable`, 12 columns) with **one row per distinct final destination of each Front Door FQDN** (see [Ingress Destinations](#ingress-destinations)). Excel only (there is no CSV equivalent).
+- **`Summary`**: Executive overview tables (Totals, **By Resource Type** showing `FQDNs`, `IP Only`, and `Total Records` sorted descending by FQDNs owned, **By TLS / Reachability Status**, **Front Door Routing Summary** (including `Application Gateways Behind Front Door` and `Rows Extended to App Gateway Backends`)).
 
-Existing output files at `-f` / `--out-file` are overwritten; a preflight check runs before scanning to fail fast if the parent folder is missing or the file is locked (e.g. open in Excel).
+Existing output files at `-f` / `--out-file` are overwritten; a preflight check runs before scanning to fail fast if the parent folder is missing or the file is locked (e.g. open in Excel). Cell text longer than Excel's 32,767-character limit is truncated with a ` ...[truncated]` suffix instead of aborting the export. Both tables and the CSV headers are generated from the single column definition in [`src/columns.rs`](./src/columns.rs).
 
 In Excel (`.xlsx`) and CSV output, every discovered exposure record includes:
 
@@ -209,9 +236,46 @@ The `Front Door Routing` sheet (or the CSV written with `--fd-routes-csv`, which
 | `Origin Routing` | How traffic reaches the origin group (see below) |
 | `Rule Condition` | Conditions/rewrite of the Rule Set rule(s) that change the origin group |
 | `Origin Group`, `Origin Path` | Origin group (Classic: backend pool) and its path prefix |
-| `Origin FQDN`, `Origin Host Header`, `Origin IP` | Origin hostname, host header sent to it, and its resolved (or literal) IPs |
+| `Origin FQDN`, `Origin Host Header`, `Origin IP` | Origin hostname, host header sent to it, and its resolved (or literal) **IPv4** addresses. IPv6 addresses are never reported anywhere in the workbook/CSV (lookups ask for `A` records only, and a hostname that only has IPv6 addresses is shown as `Unresolved (No IPv4 records)`) |
 | `Origin Resolution Status`, `Resolved At (UTC)` | DNS outcome and timestamp (empty for `Direct IP`) |
 | `State` | Composite enabled/validated state of the whole path |
+| `Ingress Chain` | **One-line summary of the whole ingress path of the row**, e.g. `www.poste.it -> route wwwposteit-routing (Changed by RuleSet 'X') -> origin group AppGw-posteitTO [172.213.252.12] -> App Gateway ponewebappgwTO01azin -> listener www.poste.it -> rule poste-it-AWS -> path /assets/*, /widgets/* -> pool poste-it-AWS -> awscms.poste.it [54.230.183.123, ...]`. Filled for every row (unrouted rows say why nothing is reachable); lists are abbreviated to 3 items (`+N more`), the full values are in the columns below. Useful when the sheet is scrolled right and the FQDN is off-screen. In Excel, this column and all following ones have a teal header to mark the ingress-chain block. |
+| `Origin App Gateway`, `Origin App Gateway Resource ID` | Set when the origin IP (literal, or resolved from the origin FQDN) is the **public frontend IP of an Application Gateway** (see [App Gateway chain](#app-gateway-chain-front-door--application-gateway--backend)) |
+| `Host Header Sent to App Gateway` | `Origin Host Header` if configured, otherwise the requested Front Door `FQDN` (Front Door forwards the request host when no override is set) |
+| `App Gateway Listener`, `App Gateway Routing Rule` | Listener (`name (HTTPS:443, exact host \| wildcard host \| basic listener)`) and request routing rule (`name (type, priority N)`) selected for that host header |
+| `App Gateway Path Match` | Gateway URL path(s) (path-map rules, or `(default)`) served by this backend pool, limited to those overlapping the Front Door `Patterns` |
+| `App Gateway Backend Pool`, `App Gateway Backend Settings` | Final backend pool and HTTP setting (`name (Https:443[, path override ...])`), or the redirect target for redirect rules |
+| `Final Backend FQDN`, `Final Backend IP` | FQDN member(s) of the pool, and every **IPv4** address: literal pool IPs, NIC private IPs, and DNS-resolved FQDN IPs (IPv6 is omitted) |
+| `Final Backend Host Header` | Host header the gateway sends to the backend (setting override, backend address, or the incoming host) |
+| `Final Backend FQDN/NIC -> IP` | Per-member mapping (only when a pool mixes several FQDN/NIC members) |
+| `Destination Location` | **Where the request finally lands**, for every row (gateway backend, or the origin itself for direct origins): `Azure (tenant resource)`, `Azure (outside inventory)`, `Private network (outside inventory)`, a recognised cloud such as `AWS` / `Google Cloud` / `Akamai`, or `External (non-Azure)` (typically on-premises). Several kinds in one destination read `Mixed: a; b`. See [Destination classification](#destination-classification) |
+| `Destination Azure Resource ID` | ARM resource ID(s) (`; `-separated) when the destination is a resource of this tenant: the App Service / storage account serving the hostname, or the VM / Load Balancer / gateway owning the IP |
+| `Backend Health` | Only with `--backend-health`: aggregated health of the matched pool and HTTP setting (`2 Healthy, 1 Unhealthy`), `No data`, or `Unavailable (...)` (for example when the account lacks the permission). Empty otherwise |
+| `App Gateway Chain Status` | `Matched` (the gateway configuration leads from the sent host header to a backend pool with members; it does **not** mean the backend is healthy), `Redirect`, `No Listener Match (host '...')`, `Listener Has No Routing Rule`, `No Backend Configured` / `No Backend Members`, `Gateway Details Unavailable (...)`; `Matched (...)` may carry notes such as `port mismatch` or `N lower-precedence listener(s) also match`. Empty when the origin is not an Application Gateway |
+
+#### Destination classification
+
+`Destination Location` is decided from the strongest available evidence (see [`src/destination.rs`](./src/destination.rs)):
+1. **Tenant inventory**: a destination hostname that is the public hostname of an inventoried resource (App Service, storage static website, ...), or a public IP that belongs to a Public IP resource of the tenant (attributed to the VM / Load Balancer / gateway it is attached to).
+2. **Private IPs**: looked up in the tenant's NICs, Load Balancer and Application Gateway frontends (Resource Graph). An IP used by several resources is reported as ambiguous, never guessed.
+3. **Azure public IP space**: the `AzureCloud` service tag (one ARM call, read concurrently with TLS probing) separates Azure IPs outside this inventory from non-Azure ones.
+4. **Reverse DNS (PTR)** of the remaining public IPs recognises well-known clouds (`*.cloudfront.net` / `*.amazonaws.com` → AWS, ...). Everything else is `External (non-Azure)`. This is a heuristic: a provider without a PTR record cannot be told apart from on-premises.
+
+#### Ingress Destinations
+
+One row per (Front Door, FQDN, destination), summarising the `Front Door Routing` rows: `Destination Location`, `Destination FQDN` / `Destination IP` / `Destination Azure Resource ID`, the `Via App Gateway` and `Via Backend Pool / Origin Group` it is reached through, `Serves Default Path` (`Yes` when the gateway's catch-all path leads here, `n/a` for direct origins), `Backend Health` and `Ingress Rows` (how many routing rows lead here). A destination is identified by its hostname when it has one; IP-only gateway backends by their IP list and IP-only direct origins by their origin group. Rows without a destination (unrouted, redirect-only) are left out.
+
+#### App Gateway chain (Front Door → Application Gateway → backend)
+
+When an origin is an Application Gateway, its configuration is read via ARM and the request Front Door would send is replayed against it. **One Front Door row becomes one row per distinct backend pool / HTTP setting**, so the final FQDN and IPs can be correlated directly. Rows for other origins are unchanged and the new columns stay empty.
+
+Selection rules (assumptions are listed so results can be sanity-checked):
+- Only gateways whose **public** frontend IP equals the origin IP are followed (private IPs are ambiguous across VNets).
+- Listener: bound to that frontend, host name (`hostName`/`hostNames`, wildcards supported) matching the sent host header, on the origin HTTPS/HTTP port (preferring HTTPS listeners). The lowest rule `priority` wins, ties fall back to exact > wildcard > basic; for wildcard Front Door domains every matching listener is reported.
+- Path-based rules: every path rule overlapping the Front Door route `Patterns` (leniently) plus the path-map default. Path filtering is skipped when the row has an `Origin Path` or a Rule Set rewrite.
+- Not evaluated: gateway rewrite rule sets, WAF, and VMSS-based NIC members (shown as `(unresolved NIC IP)`). Backend health is only reported with `--backend-health`. Backend FQDNs are resolved from the machine running the tool, so private zones will show as unresolved.
+- `--skip-origin-dns` also skips backend FQDN resolution (literal pool IPs are still reported).
+- `--backend-health` calls the gateway `backendhealth` action (a long-running POST), which needs `Microsoft.Network/applicationGateways/backendhealth/action` (e.g. *Network Contributor*; **`Reader` is not enough**). Without it the column reads `Unavailable (no permission: ...)` and the run continues.
 
 #### `Origin Routing`
 | Value | Meaning |
@@ -230,9 +294,9 @@ Rules that provably cannot match the row's FQDN (Host header, `UrlPath`/`Request
 #### `Origin Resolution Status`
 | Value | Meaning |
 | :--- | :--- |
-| `Resolved` | Origin is configured in Front Door as a **DNS hostname** (`Origin FQDN`), and live DNS lookup returned one or more `A`/`AAAA` IPs (`Origin IP`) at `Resolved At (UTC)` |
-| `Direct IP` | Origin is configured in Front Door **directly as a literal IP address** rather than a hostname (`Origin FQDN` is empty; no DNS lookup needed) |
-| `Unresolved (NXDOMAIN)` / `Unresolved (Timeout)` | Origin is configured as a hostname, and live DNS lookup (including public-DNS `1.1.1.1`/`8.8.8.8` verification) could not resolve it |
+| `Resolved` | Origin is configured in Front Door as a **DNS hostname** (`Origin FQDN`), and live DNS lookup returned one or more `A` IPv4 addresses (`Origin IP`) at `Resolved At (UTC)` |
+| `Direct IP` | Origin is configured in Front Door **directly as a literal IP address** rather than a hostname (`Origin FQDN` is empty; no DNS lookup needed). A literal IPv6 origin is shown as `Direct IP (IPv6 omitted)` with an empty `Origin IP` |
+| `Unresolved (NXDOMAIN)` / `Unresolved (Timeout)` / `Unresolved (No IPv4 records)` | Origin is configured as a hostname, and live DNS lookup (including public-DNS `1.1.1.1`/`8.8.8.8` verification) could not resolve it, or it only answered with IPv6 addresses (not reported) |
 | `No Origin (...)` | FQDN or route has no backend origin (`linkToDefaultDomain=Disabled`, `No Routes on Endpoint`, `Unassociated Custom Domain`, `Unrouted Frontend`, `Redirect Only`, `Empty Origin Group`, or `Dangling/Unonboarded CNAME`) |
 | `... [Private Link (...)]` | Suffix indicating the origin connects via Azure Front Door Premium / Classic Private Link |
 
@@ -273,10 +337,11 @@ Options:
   -s, --subscription <SUBSCRIPTIONS>      Restrict to specific subscription ID(s) (repeatable)
   -p, --concurrency <CONCURRENCY>         Max concurrent Azure API requests [default: 64]
       --tls-concurrency <TLS_CONCURRENCY> Max concurrent TLS:443 probes [default: 256]
-      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS and origin DNS [default: 75]
+      --dns-qps <DNS_QPS>                 Max DNS lookups/sec for TLS, origin and backend DNS (one IPv4 query each) [default: 150]
       --tls-timeout-ms <TLS_TIMEOUT_MS>   Per-endpoint TLS:443 timeout in ms [default: 4000]
       --skip-tls                          Skip TLS:443 probing (Azure control-plane inventory only)
       --skip-origin-dns                   Skip DNS resolution of Azure Front Door origin hostnames
+      --backend-health                    Also query Application Gateway backend health (needs backendhealth/action, e.g. Network Contributor)
   -o, --output <OUTPUT>                   Output format: excel (alias: xlsx) or csv [default: excel, or inferred from -f]
   -f, --out-file <OUT_FILE>               Output file path (aliases: --file, --output-file; defaults to azure-public-exposure.xlsx for excel, or stdout for csv)
       --fd-routes-csv <FD_ROUTES_CSV>     Companion CSV file path for Front Door routing (only valid when main output is CSV; .xlsx output includes the Front Door Routing sheet automatically)
@@ -305,4 +370,7 @@ Options:
 
 # 6. Tune DNS cap and probe concurrency for stricter/faster networks
 .\target\release\rust-public-fqdn-inventory.exe -f exposures.xlsx --concurrency 64 --tls-concurrency 256 --dns-qps 100 --tls-timeout-ms 3000
+
+# 7. Also report Application Gateway backend health (needs backendhealth/action on the gateways)
+.\target\release\rust-public-fqdn-inventory.exe -f exposures.xlsx --backend-health
 ```

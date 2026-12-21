@@ -1,13 +1,30 @@
 //! Coordinator for all Azure public IP and FQDN exposure enumerators.
 //!
-//! Enumeration runs in three pipelined phases to minimize wall-clock time across hundreds
-//! of subscriptions while staying well within Azure Resource Graph and ARM throttling limits:
-//! - **Phase 1a**: All fast Azure Resource Graph queries + Public DNS zone listing run concurrently.
-//! - **Phase 1b**: All ARM REST subresource fan-outs (Front Door custom domains/origins/routes/rule
-//!   sets and PaaS firewalls) run in parallel with the targeted NSG rules lookup.
-//! - **Phase 2**: In-memory correlation, firewall/NSG filtering, FQDN-first resolution, and deduplication.
+//! Enumeration is split into an I/O-bound discovery phase and a CPU-only correlation phase to
+//! minimize wall-clock time across hundreds of subscriptions while staying well within Azure
+//! Resource Graph (ARG) and ARM throttling limits (the shared [`ArmClient`] enforces a global
+//! concurrency cap, so running many branches at once only keeps that budget saturated):
+//!
+//! - **Phase 1 (concurrent discovery)** — four independent branches joined with
+//!   `tokio::try_join!`:
+//!   1. Azure Public DNS zones -> [`dns::DnsIndex`];
+//!   2. Front Door: ARG rows, then the per-profile ARM fan-out (custom domains, origins,
+//!      routes, rule sets) as soon as the rows arrive;
+//!   3. "network": Public IPs (+ Load Balancer backend NICs), Application Gateways, PaaS rows and
+//!      the subnet -> NSG map in parallel, then a *targeted* NSG rule download for just the NSGs
+//!      those resources reference;
+//!   4. PaaS firewall checks, which start the moment branch 3's PaaS rows yield their ARM
+//!      firewall targets (handed over through a one-shot channel) instead of waiting for the
+//!      NSG lookup.
+//! - **Phase 2 (in-memory correlation)** — pure functions over the Phase 1 data: Front Door and
+//!   PaaS first (they produce the origin/Traffic Manager indexes that Application Gateway
+//!   processing needs), then Application Gateways, then direct Public IPs (which must skip the
+//!   Public IPs already claimed by gateways and PaaS services). Records are finally
+//!   de-duplicated and sorted.
 
 pub mod app_gateway;
+pub mod appgw_chain;
+pub mod appgw_health;
 pub mod dns;
 pub mod firewall;
 pub mod front_door;
@@ -25,12 +42,16 @@ use crate::model::{ExposureRecord, FrontDoorRouteRecord, normalize_resource_id};
 /// Shared context passed to all exposure enumerators.
 #[derive(Debug, Clone)]
 pub struct EnumerationContext {
+    /// Shared ARM / Resource Graph HTTP client (global concurrency limit + retry handling).
     pub client: Arc<ArmClient>,
+    /// IDs of all subscriptions in scope, as returned by discovery (original casing).
     pub subscription_ids: Arc<Vec<String>>,
+    /// Lowercased subscription ID -> display name, used to label every emitted record.
     pub subscription_names: Arc<HashMap<String, String>>,
 }
 
 impl EnumerationContext {
+    /// Builds the context from the discovered subscriptions.
     pub fn new(client: Arc<ArmClient>, subscriptions: Vec<Subscription>) -> Self {
         let subscription_ids = subscriptions
             .iter()
@@ -38,7 +59,12 @@ impl EnumerationContext {
             .collect();
         let subscription_names = subscriptions
             .iter()
-            .map(|s| (s.subscription_id.to_ascii_lowercase(), s.display_name.clone()))
+            .map(|s| {
+                (
+                    s.subscription_id.to_ascii_lowercase(),
+                    s.display_name.clone(),
+                )
+            })
             .collect();
 
         Self {
@@ -48,15 +74,22 @@ impl EnumerationContext {
         }
     }
 
+    /// Display name of a subscription (case-insensitive ID lookup), if known. Called once per
+    /// emitted resource, so the common already-lowercase ID avoids allocating a lowercase copy.
     pub fn subscription_name(&self, subscription_id: &str) -> Option<String> {
-        self.subscription_names
-            .get(&subscription_id.to_ascii_lowercase())
-            .cloned()
+        let name = if subscription_id.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.subscription_names
+                .get(&subscription_id.to_ascii_lowercase())
+        } else {
+            self.subscription_names.get(subscription_id)
+        };
+        name.cloned()
     }
 }
 
 /// Combined output of Azure control-plane enumeration.
 pub struct EnumerationOutput {
+    /// Exposure records (deduplicated, sorted) for the "Public FQDNs" report.
     pub records: Vec<ExposureRecord>,
     /// Detailed Azure Front Door FQDN -> Route / RuleSet -> Origin mappings (Standard/Premium + non-migrated Classic).
     pub fd_routes: Vec<FrontDoorRouteRecord>,
@@ -64,6 +97,11 @@ pub struct EnumerationOutput {
     /// firewall-backed Load Balancers), used post-probe to filter unresponsive custom domains
     /// whose DNS routes through a blocking firewall.
     pub nva_firewall_ips: HashSet<String>,
+    /// Application Gateway public frontend IPs, used to extend Front Door origins to the final backends.
+    pub appgw_frontends: appgw_chain::AppGwFrontendIndex,
+    /// Public IP inventory (kept so the final-destination classification can attribute public IPs
+    /// to the tenant resources they belong to).
+    pub pip_data: public_ip::PublicIpData,
 }
 
 /// Runs all public IP / FQDN exposure enumerators across the discovered subscriptions.
@@ -73,19 +111,27 @@ pub struct EnumerationOutput {
 /// - Phase 2 correlates DNS, Front Door origins, NSGs, firewalls, Traffic Manager, Application Gateways,
 ///   PaaS services, and Direct Public IPs in memory, skipping firewalled/private-only resources and
 ///   emitting raw Public IPs strictly as fallback when no FQDN can be resolved.
+///
+/// Returns an empty output immediately when no subscription is in scope. Any discovery error
+/// aborts the run (`try_join!` cancels the remaining branches).
 pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput> {
     if ctx.subscription_ids.is_empty() {
         return Ok(EnumerationOutput {
             records: Vec::new(),
             fd_routes: Vec::new(),
             nva_firewall_ips: HashSet::new(),
+            appgw_frontends: appgw_chain::AppGwFrontendIndex::default(),
+            pip_data: public_ip::PublicIpData::default(),
         });
     }
 
+    // Branch: Front Door ARG rows, then the ARM fan-out per profile.
     let front_door = async {
         let rows = front_door::fetch_front_door_arg_data(ctx).await?;
         Ok(front_door::fetch_front_door_arm_details(ctx, rows).await)
     };
+    // The PaaS branch publishes its ARM firewall targets through this channel as soon as the
+    // rows are known, so firewall checks overlap with the (slower) NSG lookup below.
     let (firewall_tx, firewall_rx) = tokio::sync::oneshot::channel();
     let paas = async {
         let (web, data) = paas::fetch_paas_rows(ctx).await?;
@@ -95,26 +141,35 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
             .map_err(|_| std::io::Error::other("PaaS firewall worker stopped"))?;
         Ok((web, data))
     };
+    // Public IPs plus the Load Balancer backend NIC lookup that depends on them.
     let public_ips = async {
         let mut data = public_ip::fetch_public_ip_data(ctx).await?;
         public_ip::fetch_lb_backend_nics(ctx, &mut data).await?;
         Ok(data)
     };
+    // Branch: network resources. NSG rules can only be fetched selectively (just the NSGs that
+    // matter) once every consumer of subnets/NICs has reported which NSGs it needs.
     let network = async {
-        let (pip_data, appgw_rows, (paas_web_rows, paas_data_rows), subnet_to_nsg) =
-            tokio::try_join!(
-                public_ips,
-                app_gateway::fetch_app_gateways(ctx),
-                paas,
-                firewall::fetch_subnet_nsg_map(ctx),
-            )?;
+        let (pip_data, appgw_rows, (paas_web_rows, paas_data_rows), subnet_to_nsg) = tokio::try_join!(
+            public_ips,
+            app_gateway::fetch_app_gateways(ctx),
+            paas,
+            firewall::fetch_subnet_nsg_map(ctx),
+        )?;
         let mut needed_nsgs = HashSet::new();
         public_ip::collect_needed_nsg_ids(&pip_data, &subnet_to_nsg, &mut needed_nsgs);
         app_gateway::collect_needed_nsg_ids(&appgw_rows, &subnet_to_nsg, &mut needed_nsgs);
         paas::collect_needed_nsg_ids(&paas_web_rows, &subnet_to_nsg, &mut needed_nsgs);
         let nsg_index = firewall::fetch_nsg_index(ctx, subnet_to_nsg, &needed_nsgs).await?;
-        Ok((pip_data, appgw_rows, paas_web_rows, paas_data_rows, nsg_index))
+        Ok((
+            pip_data,
+            appgw_rows,
+            paas_web_rows,
+            paas_data_rows,
+            nsg_index,
+        ))
     };
+    // Branch: probe the PaaS firewalls over ARM as soon as their targets arrive.
     let paas_firewalls = async {
         let targets = firewall_rx
             .await
@@ -145,6 +200,9 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
         &firewall_decisions,
         &nsg_index,
     );
+    // Index the gateway public frontends for the later Front Door -> gateway chain correlation
+    // before `process_app_gateways` consumes the rows.
+    let appgw_frontends = appgw_chain::AppGwFrontendIndex::from_rows(&appgw_rows, &pip_data);
     let appgw = app_gateway::process_app_gateways(
         ctx,
         appgw_rows,
@@ -173,13 +231,9 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     let nva_firewall_ips = public_ip::collect_nva_firewall_public_ips(&pip_data);
     let fd_routes = fd.fd_routes;
 
-    let mut combined = Vec::with_capacity(
-        fd.records.len()
-            + appgw.records.len()
-            + paas_res.records.len()
-            + direct_pips.len(),
-    );
-    combined.extend(fd.records);
+    // Reuse the Front Door record vector as the accumulator (usually the largest one).
+    let mut combined = fd.records;
+    combined.reserve(appgw.records.len() + paas_res.records.len() + direct_pips.len());
     combined.extend(appgw.records);
     combined.extend(paas_res.records);
     combined.extend(direct_pips);
@@ -189,9 +243,16 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
         records: combined,
         fd_routes,
         nva_firewall_ips,
+        appgw_frontends,
+        pip_data,
     })
 }
 
+/// Sorts records by subscription (display name, ID), resource group, resource kind and name,
+/// endpoint kind, endpoint and resource ID (all case-insensitive) so the report is stable across
+/// runs, then drops repeats of the same (category, endpoint, resource) keeping the first one.
+///
+/// Sort keys are computed once per record (`sort_by_cached_key`) instead of per comparison.
 fn deduplicate_and_sort(records: &mut Vec<ExposureRecord>) {
     records.sort_by_cached_key(|r| {
         let sub_label = r
@@ -211,7 +272,7 @@ fn deduplicate_and_sort(records: &mut Vec<ExposureRecord>) {
         )
     });
 
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(records.len());
     records.retain(|r| {
         seen.insert((
             r.category,
@@ -242,7 +303,9 @@ mod tests {
             resource_type: kind.to_owned(),
             resource_kind: kind.to_owned(),
             resource_name: ep.to_owned(),
-            resource_id: format!("/subscriptions/{sub_name}/resourceGroups/{rg}/providers/{kind}/{ep}"),
+            resource_id: format!(
+                "/subscriptions/{sub_name}/resourceGroups/{rg}/providers/{kind}/{ep}"
+            ),
             location: None,
             details: None,
             tls: None,
@@ -254,9 +317,19 @@ mod tests {
     fn sorts_by_subscription_then_resource_group_then_resource_kind() {
         let mut records = vec![
             rec("Sub-B", "rg-a", "Microsoft.Web/sites", "b.contoso.com"),
-            rec("Sub-A", "rg-z", "Microsoft.KeyVault/vaults", "az.contoso.com"),
+            rec(
+                "Sub-A",
+                "rg-z",
+                "Microsoft.KeyVault/vaults",
+                "az.contoso.com",
+            ),
             rec("Sub-A", "rg-a", "Microsoft.Web/sites", "aw.contoso.com"),
-            rec("Sub-A", "rg-a", "Microsoft.KeyVault/vaults", "ak.contoso.com"),
+            rec(
+                "Sub-A",
+                "rg-a",
+                "Microsoft.KeyVault/vaults",
+                "ak.contoso.com",
+            ),
         ];
 
         deduplicate_and_sort(&mut records);
