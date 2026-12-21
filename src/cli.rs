@@ -1,4 +1,7 @@
 //! Command-line argument definitions parsed via `clap`.
+//!
+//! Note: `///` doc comments on [`Args`] fields and the [`Args`] struct itself are used by `clap` as
+//! the `--help` text, so implementation notes in this file use plain `//` comments instead.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -8,10 +11,16 @@ use clap::{Parser, ValueEnum};
 /// Output format for the public IP / FQDN exposure inventory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
+    // Multi-sheet `.xlsx` workbook; also accepted as `xlsx` on the command line.
     #[value(alias = "xlsx")]
     Excel,
+    // Flat CSV of the exposure table (stdout or file), optionally with a companion Front Door CSV.
     Csv,
 }
+
+// Every numeric knob uses `NonZeroUsize` so `0` is rejected at parse time instead of producing a
+// zero-permit semaphore or a zero rate limit later (which would hang the run). The defaults favour
+// throughput on large tenants and can be lowered if Azure throttles or a resolver pushes back.
 
 /// Fast Azure tenant-wide inventory of public IP and FQDN exposure.
 #[derive(Debug, Parser)]
@@ -33,8 +42,9 @@ pub struct Args {
     #[arg(long, default_value = "256")]
     pub tls_concurrency: NonZeroUsize,
 
-    /// Maximum DNS lookups per second for TLS and Front Door origin DNS
-    #[arg(long, default_value = "75")]
+    /// Maximum DNS lookups per second for TLS, Front Door origin and backend DNS (each lookup is a
+    /// single IPv4 `A` query on the wire)
+    #[arg(long, default_value = "150")]
     pub dns_qps: NonZeroUsize,
 
     /// Timeout in milliseconds for each TLS:443 connect + handshake
@@ -48,6 +58,12 @@ pub struct Args {
     /// Skip DNS resolution of Azure Front Door origin hostnames
     #[arg(long)]
     pub skip_origin_dns: bool,
+
+    /// Also query Application Gateway backend health for the gateways behind Front Door (needs the
+    /// `Microsoft.Network/applicationGateways/backendhealth/action` permission, e.g. Network
+    /// Contributor; Reader is not enough)
+    #[arg(long)]
+    pub backend_health: bool,
 
     /// Output format (`excel`/`xlsx` or `csv`; defaults to `excel`, or inferred from `-f` extension)
     #[arg(short = 'o', long, value_enum)]

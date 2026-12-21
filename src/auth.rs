@@ -10,9 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use azure_core::credentials::{AccessToken, TokenCredential};
 use azure_core::time::OffsetDateTime;
-use azure_identity::{
-    AzureCliCredential, AzureCliCredentialOptions, DeveloperToolsCredential,
-};
+use azure_identity::{AzureCliCredential, AzureCliCredentialOptions, DeveloperToolsCredential};
 use tokio::sync::RwLock;
 
 use crate::error::{AppError, Result};
@@ -28,10 +26,18 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 /// `AzureCliCredential` invokes the `az` process on each `get_token` call, so this
 /// wrapper caches the token in memory across concurrent tasks and refreshes it only
 /// when it is missing or nearing expiration.
+///
+/// Refreshes are single-flight: readers take a shared lock on the fast path, and only when the
+/// token is stale does one task take the exclusive lock and call the credential. Tasks that arrive
+/// meanwhile wait for the lock and then find the fresh token on the double-check, so a burst of
+/// hundreds of requests at expiry spawns exactly one `az` process.
 #[derive(Debug)]
 pub struct TokenProvider {
+    /// Underlying credential (`az` CLI, or `azd` as a fallback) that mints new tokens.
     credential: Arc<dyn TokenCredential>,
+    /// OAuth2 scope requested for every token (see [`ARM_SCOPE`]).
     scope: &'static str,
+    /// Most recently acquired token, if any.
     cached: RwLock<Option<AccessToken>>,
 }
 
@@ -52,6 +58,8 @@ impl TokenProvider {
         Ok(Self::from_credential(credential, ARM_SCOPE))
     }
 
+    /// Creates a provider around an arbitrary credential and scope (used by [`TokenProvider::new`]
+    /// and by tests that inject a fake credential).
     pub fn from_credential(credential: Arc<dyn TokenCredential>, scope: &'static str) -> Self {
         Self {
             credential,
@@ -62,13 +70,16 @@ impl TokenProvider {
 
     /// Returns a valid bearer token string, fetching and caching a new token if needed.
     pub async fn get_token(&self) -> Result<AccessToken> {
+        // Fast path: shared lock, no credential call.
         if let Some(token) = self.cached.read().await.as_ref()
             && is_token_fresh(token, SystemTime::now())
         {
             return Ok(token.clone());
         }
 
+        // Slow path: exclusive lock held across the credential call on purpose (single-flight).
         let mut guard = self.cached.write().await;
+        // Another task may have refreshed the token while we waited for the write lock.
         if let Some(token) = guard.as_ref()
             && is_token_fresh(token, SystemTime::now())
         {
@@ -85,6 +96,7 @@ impl TokenProvider {
     }
 }
 
+/// A token is fresh while it stays valid for longer than [`TOKEN_REFRESH_MARGIN`] after `now`.
 fn is_token_fresh(token: &AccessToken, now: SystemTime) -> bool {
     let refresh_deadline: OffsetDateTime = (now + TOKEN_REFRESH_MARGIN).into();
     token.expires_on > refresh_deadline
