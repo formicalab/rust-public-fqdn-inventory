@@ -22,7 +22,7 @@
 //! A zone whose records cannot be listed (e.g. missing RBAC) is counted and reported as a warning
 //! but never aborts the run: the index simply lacks that zone's names.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -69,10 +69,10 @@ struct RecordSetProperties {
     fqdn: Option<String>,
     /// IPv4 addresses of an `A` record set.
     #[serde(rename = "ARecords", default)]
-    a_records: Vec<ARecord>,
+    a_records: Vec<AddressRecord>,
     /// IPv6 addresses of an `AAAA` record set.
     #[serde(rename = "AAAARecords", default)]
-    aaaa_records: Vec<AaaaRecord>,
+    aaaa_records: Vec<AddressRecord>,
     /// Target of a `CNAME` record set (a CNAME record set holds at most one record).
     #[serde(rename = "CNAMERecord", default)]
     cname_record: Option<CnameRecord>,
@@ -82,29 +82,25 @@ struct RecordSetProperties {
     target_resource: Option<SubResource>,
 }
 
-/// A single `A` record.
+/// A single `A` or `AAAA` record.
 #[derive(Debug, Deserialize)]
-struct ARecord {
-    #[serde(rename = "ipv4Address")]
-    ipv4_address: String,
+struct AddressRecord {
+    /// The IP address (ARM names the field after the record type).
+    #[serde(alias = "ipv4Address", alias = "ipv6Address")]
+    address: String,
 }
 
-/// A single `AAAA` record.
-#[derive(Debug, Deserialize)]
-struct AaaaRecord {
-    #[serde(rename = "ipv6Address")]
-    ipv6_address: String,
-}
-
-/// A `CNAME` record: the canonical name the record set points to.
+/// A `CNAME` record.
 #[derive(Debug, Deserialize)]
 struct CnameRecord {
+    /// Canonical name the record set points to.
     cname: String,
 }
 
 /// ARM sub-resource reference (`{ "id": "..." }`) used by Alias records.
 #[derive(Debug, Deserialize)]
 struct SubResource {
+    /// Target resource ID; absent when the alias is not set.
     id: Option<String>,
 }
 
@@ -176,11 +172,9 @@ impl DnsIndex {
             };
             self.record_count += 1;
 
-            for a in &rs.properties.a_records {
-                self.insert_ip(&a.ipv4_address, fqdn);
-            }
-            for aaaa in &rs.properties.aaaa_records {
-                self.insert_ip(&aaaa.ipv6_address, fqdn);
+            let properties = &rs.properties;
+            for record in properties.a_records.iter().chain(&properties.aaaa_records) {
+                self.insert_ip(&record.address, fqdn);
             }
             if let Some(cname) = &rs.properties.cname_record {
                 self.insert_cname(&cname.cname, fqdn);
@@ -201,16 +195,7 @@ impl DnsIndex {
     /// Direct matches are tagged `azure_dns_a`; names reached through CNAME chains `azure_dns_cname`.
     /// `ip` is matched case-insensitively (relevant for IPv6 literals).
     pub fn fqdns_for_ip(&self, ip: &str) -> Vec<(String, &'static str)> {
-        let key = ip.trim();
-        // Avoid allocating for the common already-lowercase case (all IPv4, most IPv6).
-        let lowered;
-        let key = if key.bytes().any(|b| b.is_ascii_uppercase()) {
-            lowered = key.to_ascii_lowercase();
-            lowered.as_str()
-        } else {
-            key
-        };
-        match self.ip_to_fqdns.get(key) {
+        match self.ip_to_fqdns.get(&ip.trim().to_ascii_lowercase()) {
             Some(direct) => self.expand_with_cname_aliases(direct, "azure_dns_a"),
             None => Vec::new(),
         }
@@ -262,44 +247,29 @@ impl DnsIndex {
     /// `["shop", "www"]`. The result is sorted and never contains `target_fqdn` itself, even when
     /// the zone data contains a CNAME loop.
     pub fn cname_aliases_for(&self, target_fqdn: &str) -> Vec<String> {
-        // Most tenants resolve far more hosts than they have CNAMEs; bail out before any allocation.
-        if self.cname_target_to_aliases.is_empty() {
-            return Vec::new();
-        }
         match normalize_fqdn(target_fqdn) {
             Some(start) => self.cname_aliases_of_normalized(&start),
             None => Vec::new(),
         }
     }
 
-    /// Breadth-first walk of the reverse-CNAME graph starting at an already-normalized FQDN.
+    /// Walks the reverse-CNAME graph from an already-normalized FQDN.
     fn cname_aliases_of_normalized(&self, start: &str) -> Vec<String> {
-        // Fast path: nothing points at `start`, so there is nothing to walk or allocate.
-        if !self.cname_target_to_aliases.contains_key(start) {
-            return Vec::new();
-        }
-
-        // The `visited` set doubles as cycle protection (`start` is pre-seeded so a loop back to it is ignored)
-        // and as the de-duplicator for diamonds in the CNAME graph. All names borrow from the index.
-        let mut visited: HashSet<&str> = HashSet::new();
-        visited.insert(start);
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        queue.push_back(start);
-        let mut aliases: Vec<&str> = Vec::new();
-
-        while let Some(current) = queue.pop_front() {
-            if let Some(parents) = self.cname_target_to_aliases.get(current) {
-                for parent in parents {
-                    if visited.insert(parent.as_str()) {
-                        aliases.push(parent.as_str());
-                        queue.push_back(parent.as_str());
-                    }
+        // The set de-duplicates diamonds, stops cycles and yields a deterministic (sorted) order.
+        let mut aliases = BTreeSet::new();
+        let mut pending = vec![start];
+        while let Some(current) = pending.pop() {
+            for alias in self
+                .cname_target_to_aliases
+                .get(current)
+                .into_iter()
+                .flatten()
+            {
+                if alias != start && aliases.insert(alias.as_str()) {
+                    pending.push(alias);
                 }
             }
         }
-
-        // Sorted output keeps reports deterministic regardless of graph traversal order.
-        aliases.sort_unstable();
         aliases.into_iter().map(str::to_owned).collect()
     }
 }

@@ -24,7 +24,6 @@ pub struct Subscription {
     /// Lifecycle state (`Enabled`, `Disabled`, `Warned`, `PastDue`, `Deleted`).
     pub state: String,
     /// Entra tenant that owns the subscription; absent in some responses.
-    #[serde(default)]
     pub tenant_id: Option<String>,
 }
 

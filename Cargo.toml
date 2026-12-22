@@ -1,12 +1,12 @@
 [package]
 name = "rust-public-fqdn-inventory"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 
 [dependencies]
 # Azure SDK with Windows' built-in TLS (no AWS-LC C build). Provides the `TokenCredential` /
 # `AccessToken` types (auth.rs); `azure_identity` supplies the `az` CLI / `azd` developer credentials.
-azure_core = { version = "1.1", default-features = false, features = ["reqwest", "reqwest_gzip", "reqwest_deflate", "tokio"] }
+azure_core = { version = "1.1", default-features = false, features = ["tokio"] }
 azure_identity = { version = "1", default-features = false }
 # HTTP client for ARM / Resource Graph (azure/mod.rs): HTTP/2, gzip/deflate and system proxy support.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "json", "gzip", "deflate", "system-proxy"] }
@@ -27,16 +27,10 @@ thiserror = "2"
 # Native `.xlsx` writer (excel.rs).
 rust_xlsxwriter = "0.106"
 dns-lookup = "4.0.2"
-bytes = "1.12.2"
 
 [dev-dependencies]
 # `TokenCredential` is an `#[async_trait]` trait; needed for the fake credential in auth.rs tests.
 async-trait = "0.1"
-
-# Workaround for upstream azure_core_macros 1.0.0 omitting syn's `extra-traits` feature
-# (previously masked when tracing-attributes <= 0.1.31 used syn 2 instead of syn 3).
-[build-dependencies]
-syn = { version = "2", features = ["extra-traits"] }
 
 [profile.release]
 opt-level = 3       # optimize for runtime throughput

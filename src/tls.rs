@@ -1,40 +1,31 @@
-//! High-parallelism TLS/TCP prober with router-safe paced DNS resolution and X.509 chain parsing.
-//! It also resolves Azure Front Door origin hostnames for the `Front Door Routing` dataset
-//! ([`resolve_front_door_origins`]) and the FQDN members of Application Gateway backend pools
-//! behind them ([`resolve_appgw_backends`]), sharing run-scoped lookups via [`RunDns`].
+//! TLS/TCP prober with paced DNS resolution and X.509 chain capture, plus the DNS stages of the
+//! `Front Door Routing` dataset ([`resolve_front_door_origins`], [`resolve_appgw_backends`]) and
+//! reverse lookups ([`RunDns::reverse_lookup`]).
 //!
-//! Key design goals:
-//! - **Fast**: Probes up to `--tls-concurrency` (default 256) unique endpoints in parallel and
-//!   deduplicates identical targets across records so each FQDN/IP is probed at most once.
-//!   Work is fed through a bounded worker pool ([`run_bounded`]) so only `concurrency` tasks
-//!   ever exist at once, however many targets a very large tenant produces.
-//! - **Router-safe DNS**: Uses [`DnsPacer`] (`--dns-qps`, default 150) to smooth lookups below
-//!   consumer router DNS rate limits. Primary lookups ask the OS resolver for IPv4 (`A`) records
-//!   only, so one lookup is one wire query (the previous dual-stack `A`+`AAAA` lookups needed a
-//!   default of 75 for the same wire rate); transient failures are retried with exponential
-//!   backoff.
-//! - **Complete certificate inspection**: Wraps `rustls`'s `WebPkiServerVerifier` in
-//!   [`CapturingCertVerifier`] so certificate trust/expiry/hostname validity is verified accurately
-//!   while still capturing the full returned X.509 chain on expired, self-signed, or mismatched certs.
+//! Design points:
+//! - Work runs through a bounded pool ([`run_bounded`]); identical targets are probed once.
+//! - DNS is paced by [`DnsPacer`] (`--dns-qps`) to stay under router rate limits. Primary lookups
+//!   ask the OS resolver for `A` records only, so one lookup is normally one wire query.
+//! - [`CapturingCertVerifier`] records the real WebPKI verdict but lets the handshake finish, so
+//!   broken certificate chains can still be reported.
 //!
 //! Pipeline of [`probe_records`]:
-//! 1. Deduplicate records into unique [`ProbeKey`]s (host + SNI + [`ProbeMode`]).
-//! 2. Bulk wave: resolve (through the shared [`RunDns`] cache) and probe every key.
-//! 3. DNS recovery pass: after a quiet window, re-verify only the `DNS Not Found` keys directly
-//!    against public resolvers at a lower rate (see [`DNS_RECOVERY_QPS`]).
+//! 1. Deduplicate records into unique [`ProbeKey`]s.
+//! 2. Bulk wave: resolve and probe every key.
+//! 3. DNS recovery pass: after a quiet window, retry only the `DNS Not Found` keys, asking public
+//!    resolvers first at a lower rate (see [`DNS_RECOVERY_QPS`]).
 //! 4. Copy results back onto the records.
 //! 5. Promote IP-only records to FQDN records using names found in the presented certificate.
 //!
-//! The DNS cache ([`RunDns`]) is shared between TLS probing and Front Door origin resolution so a
-//! hostname is resolved at most once per run (failures are not cached so the recovery pass
-//! can retry them).
+//! All stages share one [`RunDns`], so successful and in-flight lookups are reused; failures are
+//! not cached and can be retried.
 
-use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use azure_core::time::OffsetDateTime;
 use rustls::client::WebPkiServerVerifier;
@@ -58,10 +49,12 @@ use crate::pool::run_bounded;
 
 /// Per-attempt timeout for one OS-resolver (`getaddrinfo`) lookup.
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
-/// Maximum number of retries after the first OS-resolver attempt (so up to 4 attempts in total).
-const DNS_MAX_RETRIES: usize = 3;
-/// Sleep before retry number `n` (0-based): exponential-ish backoff of 0.5s, 1.5s, 3s.
-const DNS_RETRY_BACKOFFS_MS: [u64; DNS_MAX_RETRIES] = [500, 1500, 3000];
+/// Sleep before OS-resolver retry `n` (0-based); its length is the maximum number of retries.
+const DNS_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_millis(3000),
+];
 /// Quiet window before a recovery pass so router rate limiters / negative caches can drain.
 const DNS_RECOVERY_COOLDOWN: Duration = Duration::from_secs(3);
 /// Upper bound on the recovery-pass query rate; never exceeds the user's `--dns-qps`.
@@ -73,8 +66,9 @@ const PUBLIC_DNS_SERVERS: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
 ];
-/// DNS record type codes (RFC 1035 / RFC 3596) used when building and parsing queries.
+/// DNS record type `A` (RFC 1035).
 const QTYPE_A: u16 = 1;
+/// DNS record type `AAAA` (RFC 3596).
 const QTYPE_AAAA: u16 = 28;
 
 /// Rolling transaction-id counter for raw DNS queries (wraps naturally at `u16::MAX`).
@@ -105,12 +99,8 @@ pub struct OriginDnsConfig {
     pub verbose: bool,
 }
 
-/// Paced DNS rate limiter that keeps outbound DNS lookups smoothly below router caps
-/// (e.g. 200 qps for a 300 qps router limit) with zero burst spikes.
-///
-/// Pacing math: the pacer hands out evenly spaced "slots" `interval = 1s / qps` apart. Each
-/// caller reserves the next free slot (`max(next_slot, now)`) and sleeps until it, so N callers
-/// arriving at once are spread over N * interval instead of firing as a burst.
+/// DNS rate limiter without bursts: it hands out slots `1s / qps` apart, and each caller reserves
+/// the next free one and sleeps until it is due.
 struct DnsPacer {
     /// Spacing between two consecutive slots.
     interval: Duration,
@@ -135,9 +125,8 @@ impl DnsPacer {
 
     /// Reserves the next free slot and sleeps until it is due.
     async fn acquire_slot(&self) {
-        // Reserve under the lock (no await), then sleep outside it so waiters never serialize
-        // on the lock for the duration of their sleep.
-        let wait_until = {
+        // Reserve under the lock, sleep outside it so waiters do not serialize on the lock.
+        let slot = {
             let mut next = self
                 .next_slot
                 .lock()
@@ -147,9 +136,9 @@ impl DnsPacer {
             slot
         };
 
-        let now = Instant::now();
-        if wait_until > now {
-            tokio::time::sleep(wait_until - now).await;
+        // Skipped when already due: even a zero sleep can wait for the next timer tick.
+        if slot > Instant::now() {
+            tokio::time::sleep_until(slot.into()).await;
         }
         self.attempts.fetch_add(1, Ordering::Relaxed);
     }
@@ -168,22 +157,25 @@ struct DnsLookup {
 /// in-flight lookup instead of each issuing their own.
 type DnsEntry = Arc<OnceCell<Result<DnsLookup, String>>>;
 
-/// One resolver for both report stages. IP literals bypass DNS, and ports are applied after lookup.
+/// Lookup rate of the recovery pass for a given `--dns-qps`.
+fn recovery_qps(qps: usize) -> usize {
+    DNS_RECOVERY_QPS.min(qps)
+}
+
+/// The run-scoped, paced DNS resolver shared by every stage. Callers do not pass IP literals to
+/// it for forward lookups, and ports are applied after lookup.
 pub struct RunDns {
     /// The user-configured `--dns-qps` (also printed in verbose output).
     qps: usize,
-    /// Pacer for the bulk wave (full `--dns-qps`).
+    /// Pacer for the bulk wave and reverse lookups (full `--dns-qps`).
     normal: DnsPacer,
-    /// Slower pacer for the recovery pass (`min(DNS_RECOVERY_QPS, qps)`).
+    /// Slower pacer for the recovery pass (see [`recovery_qps`]).
     recovery: DnsPacer,
-    /// Run-scoped cache keyed by lowercase hostname. Held only for map operations, never
+    /// Run-scoped cache keyed by lowercase hostname. Locked only for map operations, never
     /// across an `.await`.
     entries: Mutex<HashMap<String, DnsEntry>>,
     /// How many lookups were answered by an existing (finished or in-flight) entry.
     reused: AtomicUsize,
-    /// Run-scoped reverse (PTR) cache keyed by address; `None` means "no PTR record". Like
-    /// `entries`, the lock is never held across an `.await`.
-    reverse: Mutex<HashMap<IpAddr, Arc<OnceCell<Option<String>>>>>,
 }
 
 impl RunDns {
@@ -192,42 +184,25 @@ impl RunDns {
         Self {
             qps,
             normal: DnsPacer::new(qps),
-            recovery: DnsPacer::new(DNS_RECOVERY_QPS.min(qps)),
+            recovery: DnsPacer::new(recovery_qps(qps)),
             entries: Mutex::new(HashMap::new()),
             reused: AtomicUsize::new(0),
-            reverse: Mutex::new(HashMap::new()),
         }
     }
 
     /// Reverse-resolves `ip` (PTR) through the OS resolver and returns the lowercase host name, or
-    /// `None` when the address has no PTR record (or the lookup failed or timed out).
+    /// `None` when the address has no PTR record (or the lookup failed or timed out). A missing
+    /// PTR is normal, so there is no retry.
     ///
-    /// Used to recognise where a backend lives (e.g. `*.cloudfront.net` / `*.amazonaws.com`
-    /// reveal AWS). Each address is looked up once per run, takes a pacer slot like any other DNS
-    /// query, and concurrent callers share the in-flight lookup. A missing PTR is a normal
-    /// outcome, so failures are cached as `None` and never retried.
+    /// Used to recognise where a backend lives (e.g. `*.amazonaws.com` reveals AWS). It takes a
+    /// pacer slot but is not cached: the caller asks for each address once.
     pub async fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
-        let cell = {
-            let mut map = self
-                .reverse
-                .lock()
-                .expect("reverse DNS cache lock poisoned");
-            Arc::clone(map.entry(ip).or_insert_with(|| Arc::new(OnceCell::new())))
-        };
-        cell.get_or_init(|| async {
-            self.normal.acquire_slot().await;
-            let lookup = tokio::time::timeout(
-                DNS_LOOKUP_TIMEOUT,
-                tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip)),
-            )
-            .await;
-            match lookup {
-                Ok(Ok(Ok(name))) => normalize_fqdn(&name),
-                _ => None,
-            }
-        })
-        .await
-        .clone()
+        self.normal.acquire_slot().await;
+        let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip));
+        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup).await {
+            Ok(Ok(Ok(name))) => normalize_fqdn(&name),
+            _ => None,
+        }
     }
 
     /// Resolves `host`, sharing the cached/in-flight answer when one exists. With
@@ -251,23 +226,19 @@ impl RunDns {
         host: &str,
         resolve: impl AsyncFnOnce() -> Result<Vec<IpAddr>, String>,
     ) -> Result<DnsLookup, String> {
-        // Hostnames are case-insensitive; normalise so `Example.com` and `example.com` share a slot.
-        // Only allocate when the input actually contains upper-case characters.
-        let host: Cow<'_, str> = if host.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(host.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(host)
-        };
-        let entry = {
-            let mut entries = self.entries.lock().expect("DNS cache lock poisoned");
-            if let Some(entry) = entries.get(host.as_ref()) {
+        // Hostnames are case-insensitive: `Example.com` and `example.com` share a slot.
+        let host = host.to_ascii_lowercase();
+        let entry = match self
+            .entries
+            .lock()
+            .expect("DNS cache lock poisoned")
+            .entry(host.clone())
+        {
+            Entry::Occupied(slot) => {
                 self.reused.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(entry)
-            } else {
-                let entry = Arc::new(OnceCell::new());
-                entries.insert(host.clone().into_owned(), Arc::clone(&entry));
-                entry
+                Arc::clone(slot.get())
             }
+            Entry::Vacant(slot) => Arc::clone(slot.insert(DnsEntry::default())),
         };
         let result = entry
             .get_or_init(|| async {
@@ -282,16 +253,17 @@ impl RunDns {
             // slot if it is still *our* entry (another caller may already have replaced it).
             let mut entries = self.entries.lock().expect("DNS cache lock poisoned");
             if entries
-                .get(host.as_ref())
+                .get(&host)
                 .is_some_and(|current| Arc::ptr_eq(current, &entry))
             {
-                entries.remove(host.as_ref());
+                entries.remove(&host);
             }
         }
         result.clone()
     }
 
-    /// Prints one stderr line summarising pacer usage and cache reuse for the whole run.
+    /// Prints one stderr line summarising pacer usage (the "primary" count includes reverse
+    /// lookups) and cache reuse for the whole run.
     pub fn print_stats(&self) {
         eprintln!(
             "[dns] {} primary lookup attempt(s), {} recovery query/lookup attempt(s), {} cached or in-flight result(s) reused",
@@ -303,7 +275,7 @@ impl RunDns {
 }
 
 /// Raw certificate chain and verification verdict recorded during the TLS handshake.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CapturedChain {
     /// DER bytes of the leaf (index 0) followed by the intermediates as sent by the server.
     certs: Vec<Vec<u8>>,
@@ -313,23 +285,21 @@ struct CapturedChain {
     verify_details: Option<String>,
 }
 
-/// Wraps a real WebPKI `ServerCertVerifier` to record trust validity while still allowing
-/// the handshake to complete so expired, self-signed, or mismatched certificate chains are captured.
+/// Wraps the real WebPKI verifier to record its verdict while letting the handshake complete, so
+/// expired, self-signed or mismatched chains are still captured.
 ///
-/// One instance is created per probe because `captured` is that probe's private result slot;
-/// `rustls` offers no per-connection hook, so the slot cannot live in a shared verifier.
+/// One instance per probe, because `captured` is that probe's private result slot.
 #[derive(Debug)]
 struct CapturingCertVerifier {
     /// The real verifier (shared by all probes; built once from the bundled root store).
     inner: Arc<WebPkiServerVerifier>,
-    /// Filled by `verify_server_cert` with the chain and verdict of this probe's handshake.
-    captured: Arc<Mutex<Option<CapturedChain>>>,
+    /// Set by `verify_server_cert` with the chain and verdict of this probe's handshake.
+    captured: Arc<OnceLock<CapturedChain>>,
 }
 
 impl ServerCertVerifier for CapturingCertVerifier {
-    /// Runs the real WebPKI verification but *always* reports success to `rustls`, so the
-    /// handshake finishes and the inventory can report on broken certificates. The real verdict
-    /// is stored in `captured`; signature checks below stay strict.
+    /// Runs the real WebPKI verification and stores its verdict in `captured`, but *always*
+    /// reports success to `rustls` so broken certificates can be reported.
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -347,28 +317,27 @@ impl ServerCertVerifier for CapturingCertVerifier {
         );
 
         // Copy the DER out of the borrowed handshake buffers so the chain outlives the handshake.
-        let mut raw_chain = Vec::with_capacity(1 + intermediates.len());
-        raw_chain.push(end_entity.as_ref().to_vec());
-        for cert in intermediates {
-            raw_chain.push(cert.as_ref().to_vec());
-        }
+        let certs = std::iter::once(end_entity)
+            .chain(intermediates)
+            .map(|cert| cert.as_ref().to_vec())
+            .collect();
 
         let (status, verify_details) = match verify_res {
             Ok(_) => ("Valid", None),
             Err(err) => classify_cert_error(&err),
         };
 
-        if let Ok(mut guard) = self.captured.lock() {
-            *guard = Some(CapturedChain {
-                certs: raw_chain,
-                status,
-                verify_details,
-            });
-        }
+        // A handshake verifies the server certificate once, so the slot is always free here.
+        let _ = self.captured.set(CapturedChain {
+            certs,
+            status,
+            verify_details,
+        });
 
         Ok(ServerCertVerified::assertion())
     }
 
+    // The signature checks below are delegated unchanged, so they stay strict.
     fn verify_tls12_signature(
         &self,
         message: &[u8],
@@ -392,12 +361,12 @@ impl ServerCertVerifier for CapturingCertVerifier {
     }
 }
 
-/// How an endpoint is inspected, derived from its listening port specification
+/// How an endpoint is inspected, derived from its port specification
 /// (see [`select_probe_mode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ProbeMode {
     /// Endpoint speaks implicit TLS on `port` (443, Redis 6380, Redis Enterprise 10000,
-    /// Cosmos Mongo 10255, Service Fabric 19080, or alt-HTTPS 8443/4443/9443).
+    /// MongoDB vCore 10260, Service Fabric 19080, or alt-HTTPS 8443/4443/9443).
     Tls(u16),
     /// Endpoint exposes non-TLS / STARTTLS TCP port(s) -> skip TLS and run a fast TCP connect probe.
     TcpReach(u16),
@@ -410,15 +379,14 @@ enum ProbeMode {
 struct ProbeKey {
     /// Hostname or IP to connect to.
     connect_host: String,
-    /// SNI / hostname to verify against (same as `connect_host` except for wildcard fallback to IP).
+    /// SNI / hostname to verify against. It differs from `connect_host` only when a promoted
+    /// IP-only record is re-verified with the name found in its certificate.
     server_name: String,
-    /// Whether to run full TLS:443 inspection or a fast non-443 TCP reachability check.
+    /// Which kind of probe to run, and on which port.
     mode: ProbeMode,
 }
 
-/// Everything a probe task needs that is identical for all probes of one run. Built once and
-/// shared through a single `Arc`, so spawning a probe costs one refcount bump instead of cloning
-/// each component separately.
+/// Run-wide probe settings, shared by every probe task through one `Arc`.
 struct ProbeContext {
     /// Shared run-scoped, paced DNS resolver and cache.
     dns: Arc<RunDns>,
@@ -430,24 +398,19 @@ struct ProbeContext {
     timeout: Duration,
 }
 
-/// Builds the `ring` crypto provider.
-///
-/// `ring` is used intentionally instead of `aws-lc-rs` to avoid CMake/NASM build requirements on
-/// Windows. `rustls` deprecated `ring::default_provider()` in 0.23.48 only because it lacks
-/// post-quantum key exchange; it is still the only public constructor for the ring provider
-/// (its `Ring` key/random provider types are private), so the deprecation cannot be avoided
-/// without switching crypto backend.
+/// Builds the `ring` crypto provider, used instead of `aws-lc-rs` to avoid CMake/NASM build
+/// requirements on Windows. `rustls` deprecated this constructor (no post-quantum key exchange),
+/// but it is the only public one for the ring provider.
 fn ring_crypto_provider() -> Arc<CryptoProvider> {
     #[allow(deprecated)]
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Probes port 443 over TLS for every unique endpoint across `records` with high parallelism,
-/// paced DNS resolution with retries, and full X.509 certificate chain inspection.
+/// Probes every unique endpoint across `records` (TLS with certificate capture, or plain TCP
+/// reachability, per [`select_probe_mode`]) and writes the outcome to `ExposureRecord::tls`.
 ///
-/// Results are written to `ExposureRecord::tls`. IP-only records whose certificate reveals a
-/// public hostname are promoted to FQDN records at the end (see
-/// [`promote_ip_only_records_from_certs`]). Does nothing for an empty slice.
+/// IP-only records whose certificate reveals a public hostname are then promoted to FQDN records
+/// (see [`promote_ip_only_records_from_certs`]). Does nothing for an empty slice.
 pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, dns: &Arc<RunDns>) {
     if records.is_empty() {
         return;
@@ -455,8 +418,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
 
     let started = Instant::now();
     let crypto_provider = ring_crypto_provider();
-    // The root store and verifier are expensive relative to a probe, so they are built exactly
-    // once; each probe only wraps the shared verifier in a tiny `CapturingCertVerifier`.
+    // The root store and verifier are comparatively expensive, so they are built only once.
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -474,7 +436,7 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
         timeout: cfg.timeout,
     });
 
-    // Deduplicate unique targets so each unique (FQDN/IP, probe mode) is resolved and probed at most once.
+    // Records sharing a key share one probe; UDP-only keys are never probed.
     let mut unique_targets: HashSet<ProbeKey> = HashSet::new();
     let mut record_keys: Vec<Option<ProbeKey>> = Vec::with_capacity(records.len());
 
@@ -499,37 +461,23 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
         );
     }
 
-    // Bulk wave: bounded worker pool; each worker resolves (paced, cached) and probes one key.
+    // Bulk wave.
     let mut results: HashMap<ProbeKey, TlsProbeResult> = HashMap::with_capacity(unique_count);
     let mut completed = 0usize;
-    run_bounded(
-        unique_targets,
-        cfg.concurrency,
-        |key| {
-            let ctx = Arc::clone(&ctx);
-            async move {
-                let res = probe_one(&key, &ctx, false).await;
-                (key, res)
-            }
-        },
-        |(key, res)| {
-            results.insert(key, res);
-            completed += 1;
-            if cfg.verbose && completed.is_multiple_of(500) {
-                eprintln!(
-                    "[tls] Progress: {completed}/{unique_count} target(s) in {:.2}s",
-                    started.elapsed().as_secs_f64()
-                );
-            }
-        },
-    )
+    probe_all(unique_targets, &ctx, cfg.concurrency, false, |key, res| {
+        results.insert(key, res);
+        completed += 1;
+        if cfg.verbose && completed.is_multiple_of(500) {
+            eprintln!(
+                "[tls] Progress: {completed}/{unique_count} target(s) in {:.2}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    })
     .await;
 
-    // Quiet-window DNS recovery pass: if any targets returned `DNS Not Found` during the bulk
-    // wave (e.g. router DNS rate-limiter dropping multi-hop CNAME queries or Windows Dnscache
-    // negative caching), wait briefly and verify ONLY those targets directly over UDP against
-    // public recursive DNS (`1.1.1.1` / `8.8.8.8`, reading the authoritative RCODE), falling back
-    // to gentle OS-resolver retries if outbound UDP:53 is blocked.
+    // DNS recovery pass: a `DNS Not Found` may be a router rate limiter or a negative cache, so
+    // after a quiet window only those targets are checked again, against public DNS first.
     let dns_failed_keys: Vec<ProbeKey> = results
         .iter()
         .filter(|(_, res)| res.status == "DNS Not Found")
@@ -537,35 +485,23 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
         .collect();
     if !dns_failed_keys.is_empty() {
         let failed_total = dns_failed_keys.len();
-        let recovery_qps = DNS_RECOVERY_QPS.min(dns.qps);
         if cfg.verbose {
             eprintln!(
-                "[tls] Waiting {}s then verifying {failed_total} unresolved DNS target(s) against public DNS at {recovery_qps} qps...",
-                DNS_RECOVERY_COOLDOWN.as_secs()
+                "[tls] Waiting {}s then verifying {failed_total} unresolved DNS target(s) against public DNS at {} qps...",
+                DNS_RECOVERY_COOLDOWN.as_secs(),
+                recovery_qps(dns.qps)
             );
         }
         tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
 
-        // Recovery results overwrite the bulk-wave `DNS Not Found` entries; a target that is
-        // still unresolved simply gets its (more authoritative) failure message.
+        // Recovery results replace the bulk-wave failures, including their error message.
         let mut recovered = 0usize;
-        run_bounded(
-            dns_failed_keys,
-            cfg.concurrency,
-            |key| {
-                let ctx = Arc::clone(&ctx);
-                async move {
-                    let res = probe_one(&key, &ctx, true).await;
-                    (key, res)
-                }
-            },
-            |(key, res)| {
-                if res.status != "DNS Not Found" {
-                    recovered += 1;
-                }
-                results.insert(key, res);
-            },
-        )
+        probe_all(dns_failed_keys, &ctx, cfg.concurrency, true, |key, res| {
+            if res.status != "DNS Not Found" {
+                recovered += 1;
+            }
+            results.insert(key, res);
+        })
         .await;
         let unresolved = failed_total.saturating_sub(recovered);
         if recovered > 0 || cfg.verbose {
@@ -575,37 +511,27 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
         }
     }
 
-    // Copy each unique probe result back onto every record that shares its key.
-    for (rec, key_opt) in records.iter_mut().zip(record_keys) {
-        let probe = match key_opt {
-            Some(key) if key.mode == ProbeMode::UdpOnly => TlsProbeResult {
-                status: "Not Applicable (UDP Only)".to_owned(),
-                details: Some(format!(
+    // Copy each probe result onto every record that shares its key.
+    for (rec, key) in records.iter_mut().zip(record_keys) {
+        rec.tls = Some(match key {
+            Some(key) if key.mode == ProbeMode::UdpOnly => status_result(
+                "Not Applicable (UDP Only)",
+                format!(
                     "UDP-only endpoint ({}); TCP/TLS probe skipped",
                     rec.port.as_deref().unwrap_or("UDP")
-                )),
-                ..Default::default()
-            },
-            Some(key) => results
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| TlsProbeResult {
-                    status: "TLS Handshake Failed".to_owned(),
-                    details: Some("probe task missing".to_owned()),
-                    ..Default::default()
-                }),
-            None => TlsProbeResult {
-                status: "Wildcard (Not Probed)".to_owned(),
-                details: Some("Wildcard hostname without an associated Public IP".to_owned()),
-                ..Default::default()
-            },
-        };
-        rec.tls = Some(probe);
+                ),
+            ),
+            // A result is missing only if its probe task panicked.
+            Some(key) => results.get(&key).cloned().unwrap_or_else(|| {
+                status_result("TLS Handshake Failed", "probe task missing".to_owned())
+            }),
+            None => status_result(
+                "Wildcard (Not Probed)",
+                "Wildcard hostname without an associated Public IP".to_owned(),
+            ),
+        });
     }
 
-    // Second pass (zero extra DNS): for any IP-only endpoint whose TLS probe returned a
-    // certificate containing a valid public DNS SAN/CN, promote that FQDN and re-verify TLS
-    // directly against the already-known Public IP using the discovered FQDN as SNI.
     let promoted = promote_ip_only_records_from_certs(records, &ctx, cfg.concurrency).await;
 
     // Summary counters are per *record* (not per unique target), matching the report rows.
@@ -632,13 +558,38 @@ pub async fn probe_records(records: &mut [ExposureRecord], cfg: TlsProbeConfig, 
     );
 }
 
-/// Resolves DNS (`A`/`AAAA`) for all unique non-IP Front Door origin hostnames with smooth QPS
-/// pacing, public-DNS (`1.1.1.1`/`8.8.8.8`) verification for unresolved names, and UTC timestamps.
+/// Probes `keys` through the bounded pool, handing each result to `on_result` as it completes.
+/// `recovery` selects the recovery-pass DNS behaviour.
+async fn probe_all(
+    keys: impl IntoIterator<Item = ProbeKey>,
+    ctx: &Arc<ProbeContext>,
+    concurrency: usize,
+    recovery: bool,
+    mut on_result: impl FnMut(ProbeKey, TlsProbeResult),
+) {
+    run_bounded(
+        keys,
+        concurrency,
+        |key| {
+            let ctx = Arc::clone(ctx);
+            async move {
+                let res = probe_one(&key, &ctx, recovery).await;
+                (key, res)
+            }
+        },
+        |(key, res)| on_result(key, res),
+    )
+    .await;
+}
+
+/// Resolves all unique Front Door origin hostnames (see [`resolve_host_batch`]) and fills the
+/// origin IP, status and timestamp columns.
 ///
 /// Row outcomes (`origin_resolution_status`, with an optional ` [private link note]` suffix):
-/// - literal IP origin -> `Direct IP` (no DNS, `origin_fqdn` cleared);
+/// - literal IP origin -> `Direct IP` or `Direct IP (IPv6 omitted)` (no DNS, `origin_fqdn`
+///   cleared);
 /// - `--skip-origin-dns` -> `Skipped`;
-/// - answered -> `Resolved` + comma-joined IPs (IPv4 first);
+/// - answered -> `Resolved` + comma-joined IPv4 addresses, or `Unresolved (No IPv4 records)`;
 /// - otherwise `Unresolved (NXDOMAIN | No A/AAAA records | Timeout)` or plain `Unresolved`.
 ///
 /// Rows without a usable `raw_origin_target` are left untouched.
@@ -654,8 +605,7 @@ pub async fn resolve_front_door_origins(
     let started = Instant::now();
     let mut unique_hosts: HashSet<String> = HashSet::new();
 
-    // Pass 1: classify every row (IP literal vs hostname) and collect the unique hostnames so each
-    // is resolved once no matter how many routes share the origin.
+    // Pass 1: settle IP literals and collect the unique hostnames.
     for row in fd_routes.iter_mut() {
         let Some(raw) = row
             .raw_origin_target
@@ -667,23 +617,15 @@ pub async fn resolve_front_door_origins(
         };
 
         if let Ok(ip) = raw.parse::<IpAddr>() {
+            // IPv6 is never reported: a literal IPv6 origin shows no address.
+            let (address, status) = match ip {
+                IpAddr::V4(v4) => (Some(v4.to_string()), "Direct IP"),
+                IpAddr::V6(_) => (None, "Direct IP (IPv6 omitted)"),
+            };
             row.origin_fqdn = None;
-            // IPv6 is never reported: a literal IPv6 origin keeps its `Direct IP` status but shows
-            // no address.
-            match ip {
-                IpAddr::V4(v4) => {
-                    row.origin_ip = Some(v4.to_string());
-                    row.origin_resolution_status =
-                        with_private_link_note("Direct IP", row.private_link_note.as_deref());
-                }
-                IpAddr::V6(_) => {
-                    row.origin_ip = None;
-                    row.origin_resolution_status = with_private_link_note(
-                        "Direct IP (IPv6 omitted)",
-                        row.private_link_note.as_deref(),
-                    );
-                }
-            }
+            row.origin_ip = address;
+            row.origin_resolution_status =
+                with_private_link_note(status, row.private_link_note.as_deref());
             row.resolved_at_utc = None;
         } else if let Some(norm_host) = normalize_fqdn(raw) {
             row.origin_fqdn = Some(norm_host.clone());
@@ -706,39 +648,30 @@ pub async fn resolve_front_door_origins(
     let resolved_ok = outcomes.values().filter(|(res, _)| res.is_ok()).count();
     let unresolved_count = outcomes.len() - resolved_ok;
 
-    // Pass 2: write the outcome of each unique hostname back to every row that references it.
+    // Pass 2: write each hostname's outcome back to every row that references it.
     for row in fd_routes.iter_mut() {
-        let Some(ref host) = row.origin_fqdn else {
+        let Some((res, finished_at)) = row.origin_fqdn.as_ref().and_then(|h| outcomes.get(h))
+        else {
             continue;
         };
-        if let Some((res, ts)) = outcomes.get(host) {
-            match res {
-                Ok(lookup) => {
-                    row.resolved_at_utc = Some(lookup.resolved_at.clone());
-                    let ipv4 = dedup_resolved_ips(&lookup.ips);
-                    if ipv4.is_empty() {
-                        // The name only answered with IPv6 addresses, which are not reported.
-                        row.origin_ip = None;
-                        row.origin_resolution_status = with_private_link_note(
-                            "Unresolved (No IPv4 records)",
-                            row.private_link_note.as_deref(),
-                        );
-                    } else {
-                        row.origin_ip = Some(ipv4.join(", "));
-                        row.origin_resolution_status =
-                            with_private_link_note("Resolved", row.private_link_note.as_deref());
-                    }
-                }
-                Err(err) => {
-                    // Failed lookups carry no cached timestamp, so stamp the attempt time.
-                    row.resolved_at_utc = Some(ts.clone());
-                    row.origin_ip = None;
-                    let label = classify_origin_dns_error(err);
-                    row.origin_resolution_status =
-                        with_private_link_note(&label, row.private_link_note.as_deref());
-                }
+        let (resolved_at, addresses, status) = match res {
+            Ok(lookup) => {
+                let ipv4 = dedup_resolved_ips(&lookup.ips);
+                let (addresses, status) = if ipv4.is_empty() {
+                    // The name only answered with IPv6 addresses, which are not reported.
+                    (None, "Unresolved (No IPv4 records)")
+                } else {
+                    (Some(ipv4.join(", ")), "Resolved")
+                };
+                (&lookup.resolved_at, addresses, status)
             }
-        }
+            // Failed lookups carry no cached timestamp, so stamp the attempt time.
+            Err(err) => (finished_at, None, classify_origin_dns_error(err)),
+        };
+        row.resolved_at_utc = Some(resolved_at.clone());
+        row.origin_ip = addresses;
+        row.origin_resolution_status =
+            with_private_link_note(status, row.private_link_note.as_deref());
     }
 
     eprintln!(
@@ -751,13 +684,12 @@ pub async fn resolve_front_door_origins(
 /// lookup finished (used as the row timestamp for failures, which have no cached timestamp).
 type HostOutcomes = HashMap<String, (Result<DnsLookup, String>, String)>;
 
-/// Resolves a set of hostnames with bounded concurrency, then re-verifies failures against public
-/// DNS (`1.1.1.1` / `8.8.8.8`) after a brief quiet window so router DNS rate-limits or local
-/// negative caches never cause false positives.
+/// Resolves a set of hostnames with bounded concurrency, then retries failures after a quiet
+/// window, against public DNS first, so router rate limits or negative caches do not cause false
+/// "unresolved" rows.
 ///
-/// Shared by Front Door origins and Application Gateway backend FQDNs. Both stages use the same
-/// [`RunDns`], so a name already resolved during TLS probing (or by the other stage) is answered
-/// from the run-scoped cache without a new query. `label` is only used in verbose log lines.
+/// Shared by Front Door origins and Application Gateway backend FQDNs; names already resolved in
+/// this run come from the [`RunDns`] cache. `label` is only used in verbose log lines.
 async fn resolve_host_batch(
     hosts: HashSet<String>,
     cfg: OriginDnsConfig,
@@ -772,15 +704,46 @@ async fn resolve_host_batch(
         );
     }
 
-    // Bulk wave through the normal pacer (bounded worker pool; pacing still spaces the queries).
     let mut outcomes: HostOutcomes = HashMap::with_capacity(unique_count);
+    lookup_all(hosts, cfg.concurrency, dns, false, &mut outcomes).await;
+
+    // Recovery pass: failures are not cached, so they are queried again and replaced.
+    let failed_hosts: Vec<String> = outcomes
+        .iter()
+        .filter(|(_, (res, _))| res.is_err())
+        .map(|(h, _)| h.clone())
+        .collect();
+    if !failed_hosts.is_empty() {
+        if cfg.verbose {
+            eprintln!(
+                "[origin-dns] Waiting {}s then verifying {} unresolved {label}(s) via public DNS at {} qps...",
+                DNS_RECOVERY_COOLDOWN.as_secs(),
+                failed_hosts.len(),
+                recovery_qps(dns.qps)
+            );
+        }
+        tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
+        lookup_all(failed_hosts, cfg.concurrency, dns, true, &mut outcomes).await;
+    }
+
+    outcomes
+}
+
+/// Looks `hosts` up through the bounded pool and records each outcome, replacing earlier ones.
+async fn lookup_all(
+    hosts: impl IntoIterator<Item = String>,
+    concurrency: usize,
+    dns: &Arc<RunDns>,
+    recovery: bool,
+    outcomes: &mut HostOutcomes,
+) {
     run_bounded(
         hosts,
-        cfg.concurrency,
+        concurrency,
         |host| {
             let dns = Arc::clone(dns);
             async move {
-                let res = dns.lookup(&host, false).await;
+                let res = dns.lookup(&host, recovery).await;
                 (host, res, current_utc_iso8601())
             }
         },
@@ -789,43 +752,6 @@ async fn resolve_host_batch(
         },
     )
     .await;
-
-    // Recovery pass: only for failures. Failed lookups are not cached by `RunDns`, so these go
-    // back out (public-DNS-first, slower pacer) and their results replace the failed outcomes.
-    let failed_hosts: Vec<String> = outcomes
-        .iter()
-        .filter(|(_, (res, _))| res.is_err())
-        .map(|(h, _)| h.clone())
-        .collect();
-    if !failed_hosts.is_empty() {
-        let recovery_qps = DNS_RECOVERY_QPS.min(dns.qps);
-        if cfg.verbose {
-            eprintln!(
-                "[origin-dns] Waiting {}s then verifying {} unresolved {label}(s) via public DNS at {recovery_qps} qps...",
-                DNS_RECOVERY_COOLDOWN.as_secs(),
-                failed_hosts.len()
-            );
-        }
-        tokio::time::sleep(DNS_RECOVERY_COOLDOWN).await;
-
-        run_bounded(
-            failed_hosts,
-            cfg.concurrency,
-            |host| {
-                let dns = Arc::clone(dns);
-                async move {
-                    let res = dns.lookup(&host, true).await;
-                    (host, res, current_utc_iso8601())
-                }
-            },
-            |(host, res, ts)| {
-                outcomes.insert(host, (res, ts));
-            },
-        )
-        .await;
-    }
-
-    outcomes
 }
 
 /// Resolves the FQDN members of Application Gateway backend pools behind Front Door origins and
@@ -843,25 +769,21 @@ pub async fn resolve_appgw_backends(
         .iter()
         .flat_map(|r| r.appgw.pending_fqdns.iter().cloned())
         .collect();
-    if hosts.is_empty() && fd_routes.iter().all(|r| r.appgw.gateway_name.is_none()) {
-        return;
-    }
 
-    let started = Instant::now();
     let mut resolved: HashMap<String, Vec<String>> = HashMap::new();
     if !cfg.skip_dns && !hosts.is_empty() {
+        let started = Instant::now();
         let unique_count = hosts.len();
         let outcomes = resolve_host_batch(hosts, cfg, dns, "Application Gateway backend").await;
-        let resolved_ok = outcomes.values().filter(|(res, _)| res.is_ok()).count();
-        for (host, (res, _)) in outcomes {
-            if let Ok(lookup) = res {
-                resolved.insert(host, dedup_resolved_ips(&lookup.ips));
-            }
-        }
+        resolved = outcomes
+            .into_iter()
+            .filter_map(|(host, (res, _))| Some((host, dedup_resolved_ips(&res.ok()?.ips))))
+            .collect();
         eprintln!(
-            "Resolved {unique_count} unique Application Gateway backend hostname(s) in {:.2}s ({resolved_ok} resolved, {} unresolved).",
+            "Resolved {unique_count} unique Application Gateway backend hostname(s) in {:.2}s ({} resolved, {} unresolved).",
             started.elapsed().as_secs_f64(),
-            unique_count - resolved_ok
+            resolved.len(),
+            unique_count - resolved.len()
         );
     }
 
@@ -872,17 +794,13 @@ pub async fn resolve_appgw_backends(
     }
 }
 
-/// Renders resolved addresses as strings for the report: **IPv4 only**, sorted and de-duplicated so
-/// the column is stable between runs. IPv6 (`AAAA`) answers are deliberately dropped from the
-/// report (they only added noise, e.g. a dozen CDN IPv6 addresses per hostname). A hostname that
-/// answered with IPv6 only therefore yields an empty list.
+/// Renders resolved addresses for the report: **IPv4 only** (IPv6 would mostly add CDN noise),
+/// sorted and de-duplicated so the column is stable between runs.
 fn dedup_resolved_ips(addrs: &[IpAddr]) -> Vec<String> {
     let mut ips: Vec<String> = addrs
         .iter()
-        .filter_map(|a| match a {
-            IpAddr::V4(v4) => Some(v4.to_string()),
-            IpAddr::V6(_) => None,
-        })
+        .filter(|a| a.is_ipv4())
+        .map(IpAddr::to_string)
         .collect();
     ips.sort();
     ips.dedup();
@@ -891,16 +809,16 @@ fn dedup_resolved_ips(addrs: &[IpAddr]) -> Vec<String> {
 
 /// Maps a raw DNS error message (from either the OS resolver or the public-DNS path) to the
 /// short status label used in the Front Door origins sheet.
-fn classify_origin_dns_error(err: &str) -> String {
+fn classify_origin_dns_error(err: &str) -> &'static str {
     let lower = err.to_ascii_lowercase();
     if lower.contains("nxdomain") {
-        "Unresolved (NXDOMAIN)".to_owned()
+        "Unresolved (NXDOMAIN)"
     } else if lower.contains("no public a or aaaa records") {
-        "Unresolved (No A/AAAA records)".to_owned()
+        "Unresolved (No A/AAAA records)"
     } else if lower.contains("timed out") {
-        "Unresolved (Timeout)".to_owned()
+        "Unresolved (Timeout)"
     } else {
-        "Unresolved".to_owned()
+        "Unresolved"
     }
 }
 
@@ -912,135 +830,106 @@ fn with_private_link_note(status: &str, pl_note: Option<&str>) -> String {
     }
 }
 
-/// Current Unix time in whole seconds (`0` if the clock is before the epoch).
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
-}
-
 /// Current time as `YYYY-MM-DDTHH:MM:SSZ`.
 fn current_utc_iso8601() -> String {
-    format_unix_utc(unix_now_secs())
+    format_unix_utc(OffsetDateTime::now_utc().unix_timestamp())
 }
 
-/// Promotes `PublicIpFallback` records to real FQDNs whenever the presented TLS certificate
-/// reveals a valid public DNS hostname in its SAN or Subject CN, and re-verifies TLS directly
-/// against the known Public IP with that FQDN as SNI (zero extra DNS lookups).
+/// An IP-only record to be renamed after a hostname found in its certificate.
+struct Promotion {
+    /// Position of the record in the slice.
+    index: usize,
+    /// Hostname that becomes the record's endpoint.
+    fqdn: String,
+    /// Other usable certificate names, noted in `details`.
+    alt_sans: Vec<String>,
+    /// Probe that validates the certificate against `fqdn`; `None` when it cannot be run.
+    reverify: Option<ProbeKey>,
+}
+
+/// Promotes `PublicIpFallback` records whose certificate carries a public DNS hostname, and
+/// re-verifies TLS against the known IP with that name as SNI (no DNS involved).
 ///
 /// For each promoted record: `endpoint`/`fqdn` become the chosen name, `fqdn_source` is set to
-/// `tls_cert_san`, a stale `no_fqdn_found` marker is dropped from `details`, up to four further
-/// certificate names are appended as `cert_alt_sans=...`, and `tls` is replaced by the re-verified
-/// result (so hostname validation is judged against the real name rather than the bare IP).
-/// Wildcard names and non-TLS probe modes are promoted but not re-verified. Returns the number of
+/// `tls_cert_san`, the `no_fqdn_found` marker is dropped from `details`, up to four further
+/// certificate names are appended as `cert_alt_sans=...`, and `tls` is replaced by the
+/// re-verified result. Wildcard names are promoted but not re-verified. Returns the number of
 /// promoted records.
 async fn promote_ip_only_records_from_certs(
     records: &mut [ExposureRecord],
     ctx: &Arc<ProbeContext>,
     concurrency: usize,
 ) -> usize {
-    let mut reverify_targets: HashSet<ProbeKey> = HashSet::new();
-    // (record index, chosen FQDN, optional re-verification key, alternative SANs)
-    let mut candidates: Vec<(usize, String, Option<ProbeKey>, Vec<String>)> = Vec::new();
-
-    for (idx, rec) in records.iter().enumerate() {
+    let mut promotions = Vec::new();
+    for (index, rec) in records.iter().enumerate() {
         if rec.endpoint_kind != EndpointKind::PublicIpFallback {
             continue;
         }
         let Some(ref tls) = rec.tls else {
             continue;
         };
-        let Some((primary_fqdn, extra_sans)) = pick_primary_cert_fqdn(&tls.cert_dns_names) else {
+        let Some((fqdn, alt_sans)) = pick_primary_cert_fqdn(&tls.cert_dns_names) else {
             continue;
         };
-        // The IP to re-probe: the record's Public IP, or (when none is recorded) the endpoint
-        // itself, which for IP-only records is the literal address. Anything that is not an
-        // IP literal is skipped so promotion never triggers DNS.
-        let Some(ip) = rec
-            .public_ip
-            .as_deref()
-            .or(Some(rec.endpoint.as_str()))
-            .map(str::trim)
-            .filter(|s| s.parse::<IpAddr>().is_ok())
-        else {
+        // For IP-only records without a Public IP the endpoint is the address itself. Anything
+        // that is not an IP literal is skipped so promotion never triggers DNS.
+        let ip = rec.public_ip.as_deref().unwrap_or(&rec.endpoint).trim();
+        if ip.parse::<IpAddr>().is_err() {
             continue;
-        };
+        }
 
-        // Wildcards are not re-verified (no concrete name to use as SNI), and only implicit-TLS
-        // ports can be re-verified.
-        let reverify_key = if !primary_fqdn.starts_with("*.")
-            && let ProbeMode::Tls(port) = select_probe_mode(rec.port.as_deref(), &rec.resource_type)
-        {
-            let k = ProbeKey {
+        // A wildcard cannot be used as SNI, and only TLS ports can be re-verified.
+        let reverify = match select_probe_mode(rec.port.as_deref(), &rec.resource_type) {
+            mode @ ProbeMode::Tls(_) if !fqdn.starts_with("*.") => Some(ProbeKey {
                 connect_host: ip.to_owned(),
-                server_name: primary_fqdn.clone(),
-                mode: ProbeMode::Tls(port),
-            };
-            reverify_targets.insert(k.clone());
-            Some(k)
-        } else {
-            None
+                server_name: fqdn.clone(),
+                mode,
+            }),
+            _ => None,
         };
 
-        candidates.push((idx, primary_fqdn, reverify_key, extra_sans));
+        promotions.push(Promotion {
+            index,
+            fqdn,
+            alt_sans,
+            reverify,
+        });
     }
 
-    if candidates.is_empty() {
-        return 0;
-    }
-
-    // Re-verify through the same bounded pool; the targets are IP literals so no DNS is involved.
-    let mut reverified: HashMap<ProbeKey, TlsProbeResult> =
-        HashMap::with_capacity(reverify_targets.len());
-    run_bounded(
-        reverify_targets,
-        concurrency,
-        |key| {
-            let ctx = Arc::clone(ctx);
-            async move {
-                let res = probe_one(&key, &ctx, false).await;
-                (key, res)
-            }
-        },
-        |(key, res)| {
-            reverified.insert(key, res);
-        },
-    )
+    let targets: HashSet<ProbeKey> = promotions
+        .iter()
+        .filter_map(|p| p.reverify.clone())
+        .collect();
+    let mut reverified = HashMap::with_capacity(targets.len());
+    probe_all(targets, ctx, concurrency, false, |key, res| {
+        reverified.insert(key, res);
+    })
     .await;
 
-    let promoted = candidates.len();
-    for (idx, primary_fqdn, key_opt, extra_sans) in candidates {
-        let rec = &mut records[idx];
-        rec.endpoint = primary_fqdn.clone();
+    let promoted = promotions.len();
+    for promotion in promotions {
+        let rec = &mut records[promotion.index];
+        rec.endpoint = promotion.fqdn.clone();
         rec.endpoint_kind = EndpointKind::Fqdn;
-        rec.fqdn = Some(primary_fqdn);
+        rec.fqdn = Some(promotion.fqdn);
         rec.fqdn_source = Some("tls_cert_san".to_owned());
 
-        // Replace any stale `no_fqdn_found` marker in `details`, and note extra SANs if present.
-        let mut cleaned_details = rec
-            .details
-            .take()
-            .map(|d| {
-                d.split(", ")
-                    .filter(|part| *part != "no_fqdn_found")
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty());
+        let kept = rec.details.take().map(|d| {
+            d.split(", ")
+                .filter(|part| *part != "no_fqdn_found")
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+        let san_note = (!promotion.alt_sans.is_empty())
+            .then(|| format!("cert_alt_sans={}", promotion.alt_sans.join(";")));
+        let details: Vec<String> = kept
+            .into_iter()
+            .chain(san_note)
+            .filter(|s| !s.is_empty())
+            .collect();
+        rec.details = (!details.is_empty()).then(|| details.join(", "));
 
-        if !extra_sans.is_empty() {
-            let san_note = format!("cert_alt_sans={}", extra_sans.join(";"));
-            cleaned_details = match cleaned_details {
-                Some(d) => Some(format!("{d}, {san_note}")),
-                None => Some(san_note),
-            };
-        }
-        rec.details = cleaned_details;
-
-        if let Some(key) = key_opt
-            && let Some(new_tls) = reverified.get(&key)
-        {
+        if let Some(new_tls) = promotion.reverify.and_then(|key| reverified.get(&key)) {
             rec.tls = Some(new_tls.clone());
         }
     }
@@ -1048,17 +937,14 @@ async fn promote_ip_only_records_from_certs(
     promoted
 }
 
-/// Picks the best public DNS hostname from the leaf certificate's extracted DNS names.
-/// Prefers concrete (non-wildcard) public hostnames over wildcards and ignores local/internal names.
+/// Picks the best public hostname among the certificate's DNS names (a concrete name is preferred
+/// over a wildcard) and returns it with up to four of the other usable names.
 fn pick_primary_cert_fqdn(dns_names: &[String]) -> Option<(String, Vec<String>)> {
     let valid: Vec<&str> = dns_names
         .iter()
         .map(String::as_str)
         .filter(|name| is_usable_public_cert_hostname(name))
         .collect();
-    if valid.is_empty() {
-        return None;
-    }
 
     let primary = *valid
         .iter()
@@ -1074,27 +960,18 @@ fn pick_primary_cert_fqdn(dns_names: &[String]) -> Option<(String, Vec<String>)>
     Some((primary.to_owned(), extras))
 }
 
-/// Returns `true` for hostnames in a certificate that look like real public DNS names: they
-/// contain a dot, no spaces, are not IP literals, and are not local/internal suffixes or the
-/// Azure-owned wildcards (`*.azureedge.net`, `*.azurefd.net`) that say nothing about the endpoint.
+/// Returns `true` for certificate names (already normalized by [`extract_leaf_dns_names`]) that
+/// look like public DNS names: dotted, without spaces, not an IP literal, not under a private
+/// suffix, and not an Azure-wide wildcard that says nothing about the endpoint.
 fn is_usable_public_cert_hostname(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || !trimmed.contains('.')
-        || trimmed.contains(' ')
-        || trimmed.parse::<IpAddr>().is_ok()
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    !(lower == "localhost"
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".lan")
-        || lower.ends_with(".localdomain")
-        || lower.ends_with(".corp")
-        || lower == "*.azureedge.net"
-        || lower == "*.azurefd.net")
+    name.contains('.')
+        && !name.contains(' ')
+        && name.parse::<IpAddr>().is_err()
+        && ![".local", ".internal", ".lan", ".localdomain", ".corp"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+        && name != "*.azureedge.net"
+        && name != "*.azurefd.net"
 }
 
 /// Derives the unique probe identity for a record, or `None` when there is nothing to probe
@@ -1106,35 +983,30 @@ fn build_probe_key(rec: &ExposureRecord) -> Option<ProbeKey> {
     }
     let mode = select_probe_mode(rec.port.as_deref(), &rec.resource_type);
 
-    // Wildcard hostnames (e.g. `*.contoso.com` from wildcard App Gateway listeners) cannot be resolved via DNS.
-    // If we have an associated Public IP, probe the IP directly to capture the presented cert chain.
-    if ep.starts_with("*.") {
-        return rec
-            .public_ip
+    // A wildcard (e.g. `*.contoso.com`) cannot be resolved, so its Public IP is probed directly
+    // to capture the presented chain.
+    let host = if ep.starts_with("*.") {
+        rec.public_ip
             .as_deref()
             .map(str::trim)
-            .filter(|ip| !ip.is_empty())
-            .map(|ip| ProbeKey {
-                connect_host: ip.to_owned(),
-                server_name: ip.to_owned(),
-                mode,
-            });
-    }
+            .filter(|ip| !ip.is_empty())?
+    } else {
+        ep
+    };
 
     Some(ProbeKey {
-        connect_host: ep.to_owned(),
-        server_name: ep.to_owned(),
+        connect_host: host.to_owned(),
+        server_name: host.to_owned(),
         mode,
     })
 }
 
-/// Chooses whether an endpoint should receive a full TLS probe (on 443 or a known implicit-TLS
-/// service port), a fast TCP reachability probe, or be marked UDP-only.
+/// Chooses between a TLS probe, a plain TCP reachability probe and UDP-only for a record.
 ///
 /// `port_spec` is the comma-separated list stored on the record (`TCP:443, UDP:500`, `TCP:80-500`,
-/// `ANY:*`, or bare ports meaning TCP). Precedence: any spec covering 443 (or `*`) wins; otherwise
-/// the first known implicit-TLS port; otherwise the first TCP port (plain reachability); otherwise
-/// UDP-only. A missing/blank/unparseable spec defaults to TLS on 443.
+/// `ANY:*`, or bare ports meaning TCP). Precedence: TLS on 443 if any entry covers it (or `*`);
+/// else the first known implicit-TLS port; else the first TCP port (reachability only); else
+/// UDP-only. A missing or unparseable spec means TLS on 443.
 fn select_probe_mode(port_spec: Option<&str>, resource_type: &str) -> ProbeMode {
     let Some(spec) = port_spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return ProbeMode::Tls(443);
@@ -1159,7 +1031,7 @@ fn select_probe_mode(port_spec: Option<&str>, resource_type: &str) -> ProbeMode 
             continue;
         }
 
-        if port_part == "*" || port_part == "443" {
+        if port_part == "*" {
             return ProbeMode::Tls(443);
         }
         if let Some((start_s, end_s)) = port_part.split_once('-') {
@@ -1167,81 +1039,65 @@ fn select_probe_mode(port_spec: Option<&str>, resource_type: &str) -> ProbeMode 
             if let (Ok(start), Ok(end)) =
                 (start_s.trim().parse::<u16>(), end_s.trim().parse::<u16>())
             {
-                if start <= 443 && 443 <= end {
+                if (start..=end).contains(&443) {
                     return ProbeMode::Tls(443);
                 }
-                if first_tcp_port.is_none() && start > 0 {
-                    first_tcp_port = Some(start);
-                }
+                first_tcp_port = first_tcp_port.or((start > 0).then_some(start));
             }
         } else if let Ok(p) = port_part.parse::<u16>() {
             if p == 443 {
                 return ProbeMode::Tls(443);
             }
-            if is_known_implicit_tls_port(p, resource_type) && first_tls_port.is_none() {
-                first_tls_port = Some(p);
+            if is_known_implicit_tls_port(p, resource_type) {
+                first_tls_port = first_tls_port.or(Some(p));
             }
-            if first_tcp_port.is_none() && p > 0 {
-                first_tcp_port = Some(p);
-            }
+            first_tcp_port = first_tcp_port.or((p > 0).then_some(p));
         }
     }
 
-    if let Some(p) = first_tls_port {
-        ProbeMode::Tls(p)
-    } else if let Some(p) = first_tcp_port {
-        ProbeMode::TcpReach(p)
-    } else if saw_udp {
-        ProbeMode::UdpOnly
-    } else {
-        ProbeMode::Tls(443)
+    match (first_tls_port, first_tcp_port) {
+        (Some(p), _) => ProbeMode::Tls(p),
+        (None, Some(p)) => ProbeMode::TcpReach(p),
+        (None, None) if saw_udp => ProbeMode::UdpOnly,
+        (None, None) => ProbeMode::Tls(443),
     }
 }
 
-/// Returns `true` for non-443 ports known to speak implicit TLS directly on connect
-/// (as opposed to plaintext, SSH, UDP, or protocol-specific STARTTLS like SQL/PostgreSQL/MySQL).
+/// Returns `true` for non-443 ports that speak TLS directly on connect (unlike plaintext, SSH or
+/// STARTTLS-style protocols such as SQL, PostgreSQL and MySQL).
 fn is_known_implicit_tls_port(port: u16, resource_type: &str) -> bool {
-    // Case-insensitive comparison without allocating a lowercase copy per call.
     let is_type = |name: &str| resource_type.eq_ignore_ascii_case(name);
     match port {
         // Alternative HTTPS ports are accepted for every resource type.
         8443 | 4443 | 9443 => true,
         6380 => is_type("microsoft.cache/redis"),
         10000 => is_type("microsoft.cache/redisenterprise"),
-        10255 => is_type("microsoft.documentdb/mongoclusters"),
+        10260 => is_type("microsoft.documentdb/mongoclusters"),
         19080 => is_type("microsoft.servicefabric/clusters"),
         _ => false,
     }
 }
 
-/// Resolves `host` to addresses for the run, returning a human-readable error string on failure.
+/// Resolves `host` to addresses (IPv4 before IPv6), or returns a human-readable error.
 ///
-/// Strategy:
-/// - **Recovery mode** (`recovery_mode == true`): first ask public resolvers directly over UDP
-///   ([`resolve_via_public_udp_dns`]); only if those are unreachable fall back to the OS resolver.
-/// - **OS resolver** (`getaddrinfo` via [`tokio::net::lookup_host`]): every attempt first takes a
-///   `pacer` slot (so retries are paced too) and is bounded by [`DNS_LOOKUP_TIMEOUT`]. Failures are
-///   retried with the [`DNS_RETRY_BACKOFFS_MS`] schedule up to [`DNS_MAX_RETRIES`] times. A "host
-///   not found" answer is retried only once in the bulk wave (it is usually genuine, and the
-///   recovery pass will double-check it); timeouts and other errors, and everything in recovery
-///   mode, use the full retry budget.
-///
-/// Successful results list IPv4 addresses before IPv6.
+/// - **Recovery mode**: asks public resolvers over UDP first ([`resolve_via_public_udp_dns`]) and
+///   only falls back to the OS resolver when they give no conclusive answer.
+/// - **OS resolver** ([`os_lookup_ipv4_first`]): every attempt takes a `pacer` slot, is bounded by
+///   [`DNS_LOOKUP_TIMEOUT`] and is retried on the [`DNS_RETRY_BACKOFFS`] schedule. In the bulk
+///   wave a "not found" answer is retried only once, because it is usually genuine and the
+///   recovery pass checks it again.
 async fn resolve_with_pacing_and_retry(
     host: &str,
     pacer: &DnsPacer,
     recovery_mode: bool,
 ) -> Result<Vec<IpAddr>, String> {
-    // In recovery mode, first verify directly via UDP A/AAAA queries against public recursive DNS
-    // (`1.1.1.1`, `8.8.8.8`). This bypasses local router DNS caps and Windows Dnscache negative
-    // caching, and returns the exact RFC 1035 RCODE so only genuine NXDOMAIN stays `DNS Not Found`.
+    // Direct queries bypass router DNS caps and the Windows DNS client's negative cache.
     if recovery_mode {
         match resolve_via_public_udp_dns(host, pacer).await {
             PublicDnsOutcome::Resolved(addrs) => return Ok(addrs),
             PublicDnsOutcome::AuthoritativeNotFound(msg) => return Err(msg),
-            PublicDnsOutcome::Unavailable => {
-                // Outbound UDP:53 blocked or truncated -> fall through to gentle OS-resolver retries.
-            }
+            // E.g. outbound UDP:53 blocked: fall through to the OS resolver.
+            PublicDnsOutcome::Unavailable => {}
         }
     }
 
@@ -1260,12 +1116,12 @@ async fn resolve_with_pacing_and_retry(
         let max_retries = if is_nxdomain && !recovery_mode {
             1
         } else {
-            DNS_MAX_RETRIES
+            DNS_RETRY_BACKOFFS.len()
         };
         if attempt >= max_retries {
             return Err(err_msg);
         }
-        tokio::time::sleep(Duration::from_millis(DNS_RETRY_BACKOFFS_MS[attempt])).await;
+        tokio::time::sleep(DNS_RETRY_BACKOFFS[attempt]).await;
         attempt += 1;
     }
 }
@@ -1283,14 +1139,10 @@ const AF_INET: i32 = 2;
 
 /// Resolves `host` through the OS resolver asking for **IPv4 (`A`) records only**.
 ///
-/// `getaddrinfo` without a family hint sends an `A` *and* an `AAAA` query for every name; since
-/// IPv6 is neither reported nor needed for probing, restricting the family halves the DNS queries
-/// that go on the wire (and therefore lets the pacer run twice as many lookups per second at the
-/// same wire rate). Only when the name exists but has no `A` record (NODATA, i.e. possibly an
-/// IPv6-only host) is the lookup repeated without the restriction, so such hosts are still found.
-/// NXDOMAIN skips the fallback: a name that does not exist has no `AAAA` record either.
-///
-/// The blocking resolver call runs on tokio's blocking pool, like `tokio::net::lookup_host`.
+/// Without a family hint `getaddrinfo` sends both an `A` and an `AAAA` query, and IPv6 is not
+/// reported, so the hint halves the wire traffic. Only when the name exists without an `A` record
+/// is the lookup repeated unrestricted, so IPv6-only hosts are still found; that fallback takes no
+/// extra pacer slot. NXDOMAIN skips it: such a name has no `AAAA` record either.
 async fn os_lookup_ipv4_first(host: &str) -> Result<Vec<IpAddr>, OsLookupFailure> {
     let owned = host.to_owned();
     let v4_only = tokio::task::spawn_blocking(move || {
@@ -1312,15 +1164,14 @@ async fn os_lookup_ipv4_first(host: &str) -> Result<Vec<IpAddr>, OsLookupFailure
 
     match v4_only {
         Ok(list) if !list.is_empty() => Ok(list),
-        // Exists but has no A record (or an empty answer): look for IPv6-only hosts.
-        Ok(_) => os_lookup_any_family(host).await,
-        Err(err) if matches!(err.kind(), dns_lookup::LookupErrorKind::NoData) => {
-            os_lookup_any_family(host).await
+        Err(err) if !matches!(err.kind(), dns_lookup::LookupErrorKind::NoData) => {
+            Err(OsLookupFailure {
+                not_found: matches!(err.kind(), dns_lookup::LookupErrorKind::NoName),
+                message: std::io::Error::from(err).to_string(),
+            })
         }
-        Err(err) => Err(OsLookupFailure {
-            not_found: matches!(err.kind(), dns_lookup::LookupErrorKind::NoName),
-            message: std::io::Error::from(err).to_string(),
-        }),
+        // The name exists without an A record (or the answer was empty).
+        _ => os_lookup_any_family(host).await,
     }
 }
 
@@ -1329,8 +1180,8 @@ async fn os_lookup_any_family(host: &str) -> Result<Vec<IpAddr>, OsLookupFailure
     match tokio::net::lookup_host((host, 0)).await {
         Ok(addrs) => {
             let mut list: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
-            // Prefer IPv4 first to avoid slow IPv6 connect timeouts on IPv4-only networks.
-            list.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+            // IPv4 first, to avoid IPv6 connect timeouts on IPv4-only networks.
+            list.sort_by_key(IpAddr::is_ipv6);
             Ok(list)
         }
         Err(err) => Err(OsLookupFailure {
@@ -1353,42 +1204,32 @@ enum PublicDnsOutcome {
     Unavailable,
 }
 
-/// Performs lightweight RFC 1035 UDP lookups (`A`, then `AAAA` only when `A` is inconclusive)
-/// against `1.1.1.1:53` and `8.8.8.8:53` with retries on transient errors (`SERVFAIL`,
-/// `REFUSED`, or packet loss).
+/// Queries [`PUBLIC_DNS_SERVERS`] over UDP until one answers conclusively.
 ///
-/// Schedule: up to three rounds; each round tries both servers in order (and returns on the first
-/// conclusive answer), then sleeps 0.5s / 1.5s between rounds (no sleep after the last round).
-/// Every query takes its own pacer slot.
+/// One round over both servers per [`DNS_RETRY_BACKOFFS`] step, backing off between rounds (the
+/// last step is not slept). Every query takes its own pacer slot.
 async fn resolve_via_public_udp_dns(host: &str, pacer: &DnsPacer) -> PublicDnsOutcome {
-    for backoff_ms in [
-        Some(DNS_RETRY_BACKOFFS_MS[0]),
-        Some(DNS_RETRY_BACKOFFS_MS[1]),
-        None,
-    ] {
+    for (round, &backoff) in DNS_RETRY_BACKOFFS.iter().enumerate() {
         for &server in &PUBLIC_DNS_SERVERS {
-            // Ask for `A` first. An address answer or an NXDOMAIN already settles the question, so
-            // the `AAAA` query (the second packet on the wire) is only sent when `A` came back
-            // empty (NODATA, possibly an IPv6-only host) or failed transiently.
+            // `AAAA` is only asked when `A` settles nothing: empty (possibly IPv6-only) or failed.
             let a = query_public_dns(host, server, QTYPE_A, pacer).await;
-            let outcome = match &a {
-                DnsPacketResult::Addresses(list) if !list.is_empty() => {
-                    combine_address_answers(a, DnsPacketResult::TransientError)
-                }
-                DnsPacketResult::NxDomain => {
-                    combine_address_answers(a, DnsPacketResult::TransientError)
-                }
-                _ => {
-                    let aaaa = query_public_dns(host, server, QTYPE_AAAA, pacer).await;
-                    combine_address_answers(a, aaaa)
-                }
+            let settled = match &a {
+                DnsPacketResult::Addresses(list) => !list.is_empty(),
+                DnsPacketResult::NxDomain => true,
+                DnsPacketResult::TransientError => false,
             };
+            let aaaa = if settled {
+                DnsPacketResult::TransientError // not asked
+            } else {
+                query_public_dns(host, server, QTYPE_AAAA, pacer).await
+            };
+            let outcome = combine_address_answers(a, aaaa);
             if outcome != PublicDnsOutcome::Unavailable {
                 return outcome;
             }
         }
-        if let Some(ms) = backoff_ms {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+        if round + 1 < DNS_RETRY_BACKOFFS.len() {
+            tokio::time::sleep(backoff).await;
         }
     }
 
@@ -1411,8 +1252,7 @@ async fn query_public_dns(
     let Some(query) = build_dns_query(tx_id, host, qtype) else {
         return DnsPacketResult::TransientError;
     };
-    // Take the pacing slot first so sockets are not held open while waiting for a slot; with
-    // hundreds of concurrent lookups queued behind the pacer that would pin one socket per waiter.
+    // Wait for the slot before binding, so queued lookups do not each pin a socket.
     pacer.acquire_slot().await;
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return DnsPacketResult::TransientError;
@@ -1596,16 +1436,11 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
     None
 }
 
-/// Builds a `TlsProbeResult` carrying only a status, optional details and the resolved IPs.
-fn probe_failure(
-    status: &str,
-    details: Option<String>,
-    resolved_ips: Vec<String>,
-) -> TlsProbeResult {
+/// Builds a `TlsProbeResult` carrying only a status and its details.
+fn status_result(status: &str, details: String) -> TlsProbeResult {
     TlsProbeResult {
         status: status.to_owned(),
-        details,
-        resolved_ips,
+        details: Some(details),
         ..Default::default()
     }
 }
@@ -1620,10 +1455,9 @@ fn connect_failure_status(err: &std::io::Error) -> &'static str {
     }
 }
 
-/// Connects to the first reachable of the first two addresses (IPv4 first when resolved via the
-/// OS or the public-DNS path). The second address is only tried if the first fails, so
-/// dual-stack endpoints with a broken IPv6 path still succeed over IPv4 without a long wait.
-/// Returns the last error on failure.
+/// Connects to the first of the first two addresses that accepts, returning the last error
+/// otherwise. The second is tried only after the first *fails*; a silently dropped first address
+/// uses up the whole probe timeout.
 async fn connect_first_two(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
     let mut last_err = std::io::Error::new(
         std::io::ErrorKind::AddrNotAvailable,
@@ -1638,128 +1472,91 @@ async fn connect_first_two(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
     Err(last_err)
 }
 
-/// Probes a single unique target: resolves the host (unless it is an IP literal), then either
-/// opens a plain TCP connection ([`ProbeMode::TcpReach`]) or completes a TLS handshake while
-/// capturing the certificate chain ([`ProbeMode::Tls`]).
+/// Probes one unique target: resolves the host (unless it is an IP literal), then runs
+/// [`probe_tcp`] or [`probe_tls`] according to `key.mode`.
 ///
-/// `recovery` selects the recovery-pass DNS behaviour (public DNS first, full retry budget).
-/// The `ctx.timeout` budget covers connecting (and the handshake) only; DNS has its own
-/// timeouts/retries. Never fails: every error is mapped to a status string on the result, e.g.
-/// `DNS Not Found`, `Connection Refused`, `Unreachable`, `Timed Out`, `TLS Handshake Failed`, or
-/// the certificate verdicts produced by [`CapturingCertVerifier`].
+/// `recovery` selects the recovery-pass DNS behaviour. `ctx.timeout` covers connecting and the
+/// handshake only; DNS has its own timeouts. Never fails: errors become the result's status.
+/// UDP-only keys must not be passed in.
 async fn probe_one(key: &ProbeKey, ctx: &ProbeContext, recovery: bool) -> TlsProbeResult {
-    let timeout = ctx.timeout;
-    let target_port = match key.mode {
-        ProbeMode::Tls(p) | ProbeMode::TcpReach(p) => p,
-        ProbeMode::UdpOnly => {
-            return TlsProbeResult {
-                status: "Not Applicable (UDP Only)".to_owned(),
-                ..Default::default()
-            };
-        }
+    let (ProbeMode::Tls(port) | ProbeMode::TcpReach(port)) = key.mode else {
+        unreachable!("UDP-only keys are never queued for probing");
     };
 
-    // IP literals skip DNS entirely; hostnames go through the shared, paced, cached resolver.
-    let addrs: Vec<_> = if let Ok(ip) = key.connect_host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, target_port)]
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = key.connect_host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
     } else {
         match ctx.dns.lookup(&key.connect_host, recovery).await {
             Ok(lookup) => lookup
                 .ips
                 .into_iter()
-                .map(|ip| SocketAddr::new(ip, target_port))
+                .map(|ip| SocketAddr::new(ip, port))
                 .collect(),
-            Err(err) => return probe_failure("DNS Not Found", Some(err), Vec::new()),
+            Err(err) => return status_result("DNS Not Found", err),
         }
     };
-    // `IpAddr`'s Display output is already lowercase (IPv6 hex digits are emitted in lowercase).
-    let resolved_ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
 
-    // Fast TCP-only reachability probe for non-443 TCP ports (skips TLS handshake).
-    if let ProbeMode::TcpReach(port) = key.mode {
-        let tcp_fut = async {
-            match connect_first_two(&addrs).await {
-                // The connection is dropped immediately; only reachability matters.
-                Ok(_) => probe_failure(
-                    "TCP Reachable",
-                    Some(format!(
-                        "TCP port {port} accepted connection (non-443, TLS skipped)"
-                    )),
-                    resolved_ips.clone(),
-                ),
-                Err(err) => probe_failure(
-                    connect_failure_status(&err),
-                    Some(format!("TCP port {port}: {err}")),
-                    resolved_ips.clone(),
-                ),
-            }
-        };
+    let mut result = if matches!(key.mode, ProbeMode::TcpReach(_)) {
+        probe_tcp(&addrs, port, ctx.timeout).await
+    } else {
+        probe_tls(&addrs, &key.server_name, ctx).await
+    };
+    result.resolved_ips = addrs.iter().map(|a| a.ip().to_string()).collect();
+    result
+}
 
-        return match tokio::time::timeout(timeout, tcp_fut).await {
-            Ok(res) => res,
-            Err(_) => probe_failure(
-                "Timed Out",
-                Some(format!(
-                    "TCP port {port} timed out after {}ms",
-                    timeout.as_millis()
-                )),
-                resolved_ips,
-            ),
-        };
+/// TCP reachability check for non-TLS ports; the connection is dropped as soon as it is open.
+async fn probe_tcp(addrs: &[SocketAddr], port: u16, timeout: Duration) -> TlsProbeResult {
+    match tokio::time::timeout(timeout, connect_first_two(addrs)).await {
+        Ok(Ok(_)) => status_result(
+            "TCP Reachable",
+            format!("TCP port {port} accepted connection (non-443, TLS skipped)"),
+        ),
+        Ok(Err(err)) => status_result(
+            connect_failure_status(&err),
+            format!("TCP port {port}: {err}"),
+        ),
+        Err(_) => status_result(
+            "Timed Out",
+            format!("TCP port {port} timed out after {}ms", timeout.as_millis()),
+        ),
     }
+}
 
-    let server_name = match ServerName::try_from(key.server_name.clone()) {
+/// Connects and completes a TLS handshake for `server_name`, capturing the certificate chain.
+async fn probe_tls(addrs: &[SocketAddr], server_name: &str, ctx: &ProbeContext) -> TlsProbeResult {
+    let server_name = match ServerName::try_from(server_name.to_owned()) {
         Ok(sn) => sn,
         Err(err) => {
-            return probe_failure(
+            return status_result(
                 "TLS Handshake Failed",
-                Some(format!("Invalid server name: {err}")),
-                resolved_ips,
+                format!("Invalid server name: {err}"),
             );
         }
     };
 
-    // Per-probe verifier wrapper: records the chain and verdict of *this* handshake (see
-    // `CapturingCertVerifier`). The expensive parts (root store, WebPKI verifier, crypto
-    // provider) are shared through `ctx`.
-    let captured = Arc::new(Mutex::new(None::<CapturedChain>));
+    let captured = Arc::new(OnceLock::new());
     let verifier = Arc::new(CapturingCertVerifier {
         inner: Arc::clone(&ctx.webpki_verifier),
         captured: Arc::clone(&captured),
     });
-
-    let config = match ClientConfig::builder_with_provider(Arc::clone(&ctx.crypto_provider))
+    let config = ClientConfig::builder_with_provider(Arc::clone(&ctx.crypto_provider))
         .with_safe_default_protocol_versions()
-    {
-        Ok(b) => b
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth(),
-        Err(err) => {
-            return probe_failure("TLS Handshake Failed", Some(err.to_string()), resolved_ips);
-        }
-    };
-
+        .expect("ring provider supports the default protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
-    let probe_fut = async {
-        let stream = match connect_first_two(&addrs).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                stream
-            }
-            Err(err) => {
-                return probe_failure(
-                    connect_failure_status(&err),
-                    Some(err.to_string()),
-                    resolved_ips.clone(),
-                );
-            }
+    let handshake = async {
+        let stream = match connect_first_two(addrs).await {
+            Ok(stream) => stream,
+            Err(err) => return status_result(connect_failure_status(&err), err.to_string()),
         };
+        let _ = stream.set_nodelay(true);
 
-        // The capturing verifier always accepts the certificate, so a handshake error here is a
-        // protocol-level failure (no common version/cipher, bad handshake signature, alert,
-        // reset, ...). Even then the chain may already have been captured, so it is still reported.
+        // The capturing verifier accepts any certificate, so an error here is a protocol-level
+        // failure. The chain may already have been captured and is then still reported.
         match connector.connect(server_name, stream).await {
             Ok(tls_stream) => {
                 let tls_version = tls_stream
@@ -1767,45 +1564,37 @@ async fn probe_one(key: &ProbeKey, ctx: &ProbeContext, recovery: bool) -> TlsPro
                     .1
                     .protocol_version()
                     .map(format_tls_version);
-                let chain_opt = captured.lock().ok().and_then(|mut g| g.take());
-                let mut res = build_cert_result(tls_version, chain_opt);
-                res.resolved_ips = resolved_ips.clone();
-                res
+                build_cert_result(tls_version, captured.get())
             }
             Err(err) => {
-                let chain_opt = captured.lock().ok().and_then(|mut g| g.take());
-                let mut res = build_cert_result(None, chain_opt);
+                let mut res = build_cert_result(None, captured.get());
                 res.status = "TLS Handshake Failed".to_owned();
                 res.details = Some(err.to_string());
-                res.resolved_ips = resolved_ips.clone();
                 res
             }
         }
     };
 
-    match tokio::time::timeout(timeout, probe_fut).await {
-        Ok(res) => res,
-        Err(_) => probe_failure(
-            "Timed Out",
-            Some(format!("Timed out after {}ms", timeout.as_millis())),
-            resolved_ips,
-        ),
-    }
+    tokio::time::timeout(ctx.timeout, handshake)
+        .await
+        .unwrap_or_else(|_| {
+            status_result(
+                "Timed Out",
+                format!("Timed out after {}ms", ctx.timeout.as_millis()),
+            )
+        })
 }
 
 /// Turns the captured handshake data into a `TlsProbeResult`: status/details from the WebPKI
-/// verdict, plus leaf subject/issuer/expiry/SAN names and a summary of the whole chain.
+/// verdict, leaf subject/issuer/expiry/names, and a summary of the whole chain.
 ///
-/// - No captured chain (handshake succeeded without our verifier running) -> plain `Valid`.
-/// - `cert_days_to_expiry` is whole days, truncated toward zero, and negative once expired.
-/// - Unparseable DER certificates are reported as `<unparseable>` in the chain columns and do
-///   not contribute to the minimum expiry.
-/// - `resolved_ips` is left empty; the caller fills it in.
-fn build_cert_result(
-    tls_version: Option<String>,
-    chain_opt: Option<CapturedChain>,
-) -> TlsProbeResult {
-    let Some(chain) = chain_opt else {
+/// - No captured chain (the verifier never ran) -> plain `Valid`.
+/// - `cert_days_to_expiry` is whole days, truncated toward zero, negative once expired.
+/// - Unparseable certificates show as `<unparseable>` in the chain columns and are ignored for
+///   the minimum expiry.
+/// - `resolved_ips` is left for the caller to fill in.
+fn build_cert_result(tls_version: Option<String>, chain: Option<&CapturedChain>) -> TlsProbeResult {
+    let Some(chain) = chain else {
         return TlsProbeResult {
             status: "Valid".to_owned(),
             tls_version,
@@ -1813,92 +1602,73 @@ fn build_cert_result(
         };
     };
 
-    let now_unix = unix_now_secs();
-
-    let mut leaf_subject = None;
-    let mut leaf_issuer = None;
-    let mut leaf_not_after = None;
-    let mut leaf_days_to_expiry = None;
-    let mut leaf_dns_names = Vec::new();
-    let mut chain_issuers = Vec::with_capacity(chain.certs.len());
-    let mut chain_expirations = Vec::with_capacity(chain.certs.len());
-    let mut min_not_after_ts: Option<i64> = None;
-
-    for (idx, der) in chain.certs.iter().enumerate() {
-        match X509Certificate::from_der(der) {
-            Ok((_, cert)) => {
-                let issuer = format_x509_name(cert.issuer());
-                let not_after_ts = cert.validity().not_after.timestamp();
-                let not_after_str = format_unix_utc(not_after_ts);
-
-                if idx == 0 {
-                    leaf_subject = Some(format_x509_name(cert.subject()));
-                    leaf_issuer = Some(issuer.clone());
-                    leaf_not_after = Some(not_after_str.clone());
-                    leaf_days_to_expiry = Some((not_after_ts - now_unix) / 86_400);
-                    leaf_dns_names = extract_leaf_dns_names(&cert);
-                }
-
-                min_not_after_ts = Some(match min_not_after_ts {
-                    Some(cur) => cur.min(not_after_ts),
-                    None => not_after_ts,
-                });
-                chain_issuers.push(issuer);
-                chain_expirations.push(not_after_str);
-            }
-            Err(_) => {
-                chain_issuers.push("<unparseable>".to_owned());
-                chain_expirations.push("<unparseable>".to_owned());
-            }
-        }
-    }
+    let parsed: Vec<Option<X509Certificate<'_>>> = chain
+        .certs
+        .iter()
+        .map(|der| X509Certificate::from_der(der).ok().map(|(_, cert)| cert))
+        .collect();
+    let leaf = parsed.first().and_then(Option::as_ref);
+    let not_after = |cert: &X509Certificate<'_>| cert.validity().not_after.timestamp();
+    // One ` | `-separated entry per certificate, leaf first.
+    let column = |render: &dyn Fn(&X509Certificate<'_>) -> String| {
+        parsed
+            .iter()
+            .map(|c| {
+                c.as_ref()
+                    .map_or_else(|| "<unparseable>".to_owned(), render)
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
 
     TlsProbeResult {
         status: chain.status.to_owned(),
         tls_version,
-        details: chain.verify_details,
-        cert_subject: leaf_subject,
-        cert_issuer: leaf_issuer,
-        cert_not_after: leaf_not_after,
-        cert_days_to_expiry: leaf_days_to_expiry,
+        details: chain.verify_details.clone(),
+        cert_subject: leaf.map(|c| format_x509_name(c.subject())),
+        cert_issuer: leaf.map(|c| format_x509_name(c.issuer())),
+        cert_not_after: leaf.map(|c| format_unix_utc(not_after(c))),
+        cert_days_to_expiry: leaf
+            .map(|c| (not_after(c) - OffsetDateTime::now_utc().unix_timestamp()) / 86_400),
         cert_chain_length: Some(chain.certs.len()),
-        cert_chain_issuers: (!chain_issuers.is_empty()).then(|| chain_issuers.join(" | ")),
-        cert_chain_expirations: (!chain_expirations.is_empty())
-            .then(|| chain_expirations.join(" | ")),
-        cert_chain_min_not_after: min_not_after_ts.map(format_unix_utc),
+        cert_chain_issuers: Some(column(&|c| format_x509_name(c.issuer()))),
+        cert_chain_expirations: Some(column(&|c| format_unix_utc(not_after(c)))),
+        cert_chain_min_not_after: parsed
+            .iter()
+            .flatten()
+            .map(not_after)
+            .min()
+            .map(format_unix_utc),
         resolved_ips: Vec::new(),
-        cert_dns_names: leaf_dns_names,
+        cert_dns_names: leaf.map(extract_leaf_dns_names).unwrap_or_default(),
     }
 }
 
-/// Extracts normalized DNS hostnames from a leaf certificate's Subject CN (first) and SAN DNSName entries.
+/// Extracts the leaf's normalized, de-duplicated DNS names: Subject CN first, then SAN entries.
 fn extract_leaf_dns_names(cert: &X509Certificate<'_>) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(cn) = cert
+    let common_name = cert
         .subject()
         .iter_common_name()
         .next()
-        .and_then(|a| a.as_str().ok())
-        .and_then(normalize_fqdn)
-        && seen.insert(cn.clone())
-    {
-        names.push(cn);
-    }
+        .and_then(|a| a.as_str().ok());
+    let sans = cert
+        .subject_alternative_name()
+        .ok()
+        .flatten()
+        .into_iter()
+        .flat_map(|ext| &ext.value.general_names)
+        .filter_map(|name| match name {
+            GeneralName::DNSName(dns) => Some(*dns),
+            _ => None,
+        });
 
-    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
-        for general_name in &san_ext.value.general_names {
-            if let GeneralName::DNSName(dns) = general_name
-                && let Some(norm) = normalize_fqdn(dns)
-                && seen.insert(norm.clone())
-            {
-                names.push(norm);
-            }
-        }
-    }
-
-    names
+    let mut seen = HashSet::new();
+    common_name
+        .into_iter()
+        .chain(sans)
+        .filter_map(normalize_fqdn)
+        .filter(|name| seen.insert(name.clone()))
+        .collect()
 }
 
 /// Renders a negotiated protocol version for the report (`TLS 1.3`, `TLS 1.2`); anything else
@@ -1914,17 +1684,16 @@ fn format_tls_version(version: ProtocolVersion) -> String {
 /// Short `CN=..., O=...` rendering of an X.509 name; falls back to the name's full string form
 /// when neither attribute is present.
 fn format_x509_name(name: &X509Name<'_>) -> String {
-    let mut parts = Vec::new();
-    if let Some(cn) = name.iter_common_name().next().and_then(|a| a.as_str().ok()) {
-        parts.push(format!("CN={cn}"));
-    }
-    if let Some(org) = name
+    let common_name = name.iter_common_name().next().and_then(|a| a.as_str().ok());
+    let organization = name
         .iter_organization()
         .next()
-        .and_then(|a| a.as_str().ok())
-    {
-        parts.push(format!("O={org}"));
-    }
+        .and_then(|a| a.as_str().ok());
+    let parts: Vec<String> = common_name
+        .map(|cn| format!("CN={cn}"))
+        .into_iter()
+        .chain(organization.map(|org| format!("O={org}")))
+        .collect();
     if parts.is_empty() {
         name.to_string()
     } else {
@@ -1949,7 +1718,7 @@ fn format_unix_utc(ts: i64) -> String {
     }
 }
 
-/// Maps a `rustls` WebPKI verification error into a clear, non-technical status label + detail note.
+/// Maps a `rustls` verification error to the report's status label and detail note.
 fn classify_cert_error(err: &RustlsError) -> (&'static str, Option<String>) {
     match err {
         RustlsError::InvalidCertificate(cert_err) => match cert_err {
@@ -1983,28 +1752,28 @@ fn classify_cert_error(err: &RustlsError) -> (&'static str, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::AppGwChain;
     use tokio::task::JoinSet;
 
     #[test]
     fn reported_origin_ips_are_ipv4_only_sorted_and_deduplicated() {
         let addrs: Vec<IpAddr> = [
-            "2600:9000:20dd::1",
-            "54.230.183.91",
-            "54.230.183.22",
-            "54.230.183.91",
-            "2600:9000:20dd::2",
+            "2001:db8:20::1",
+            "198.51.100.91",
+            "198.51.100.22",
+            "198.51.100.91",
+            "2001:db8:20::2",
         ]
         .iter()
         .map(|s| s.parse().unwrap())
         .collect();
         assert_eq!(
             dedup_resolved_ips(&addrs),
-            vec!["54.230.183.22".to_owned(), "54.230.183.91".to_owned()]
+            vec!["198.51.100.22".to_owned(), "198.51.100.91".to_owned()]
         );
         // A name that answered with IPv6 only yields nothing to report.
         assert!(dedup_resolved_ips(&["2001:db8::1".parse().unwrap()]).is_empty());
     }
-    use crate::model::AppGwChain;
 
     #[test]
     fn formats_unix_timestamps_as_iso8601_utc() {
@@ -2243,60 +2012,39 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_ip_literal_origins_and_preserves_no_origin_rows() {
-        let mut routes = vec![
-            FrontDoorRouteRecord {
-                subscription_id: "sub1".to_owned(),
-                subscription_name: None,
-                resource_group: "rg1".to_owned(),
-                front_door_name: "afd1".to_owned(),
-                sku: "Standard_AzureFrontDoor".to_owned(),
-                endpoint_name: Some("ep1".to_owned()),
-                fqdn: "app.contoso.com".to_owned(),
-                fqdn_type: "Custom Domain".to_owned(),
-                patterns: "/*".to_owned(),
-                accepted_protocols: "HTTPS".to_owned(),
-                route: "default".to_owned(),
-                origin_routing: "Default (Route)".to_owned(),
-                rule_condition: None,
-                origin_group: Some("og1".to_owned()),
-                origin_path: None,
-                origin_fqdn: None,
-                origin_host_header: Some("app.contoso.com".to_owned()),
-                origin_ip: None,
-                origin_resolution_status: "Pending DNS".to_owned(),
-                resolved_at_utc: None,
-                state: "Active".to_owned(),
-                raw_origin_target: Some("198.51.100.77".to_owned()),
-                private_link_note: Some("Private Link (Approved)".to_owned()),
-                appgw: AppGwChain::default(),
-            },
-            FrontDoorRouteRecord {
-                subscription_id: "sub1".to_owned(),
-                subscription_name: None,
-                resource_group: "rg1".to_owned(),
-                front_door_name: "afd1".to_owned(),
-                sku: "Standard_AzureFrontDoor".to_owned(),
-                endpoint_name: None,
-                fqdn: "orphan.contoso.com".to_owned(),
-                fqdn_type: "Custom Domain".to_owned(),
-                patterns: "-".to_owned(),
-                accepted_protocols: "-".to_owned(),
-                route: "-".to_owned(),
-                origin_routing: "No Route".to_owned(),
-                rule_condition: None,
-                origin_group: None,
-                origin_path: None,
-                origin_fqdn: None,
-                origin_host_header: None,
-                origin_ip: None,
-                origin_resolution_status: "No Origin (Unassociated Custom Domain)".to_owned(),
-                resolved_at_utc: None,
-                state: "Disabled (No Route)".to_owned(),
-                raw_origin_target: None,
-                private_link_note: None,
-                appgw: AppGwChain::default(),
-            },
-        ];
+        let routed = FrontDoorRouteRecord {
+            subscription_id: "sub1".to_owned(),
+            subscription_name: None,
+            resource_group: "rg1".to_owned(),
+            front_door_name: "afd1".to_owned(),
+            sku: "Standard_AzureFrontDoor".to_owned(),
+            endpoint_name: Some("ep1".to_owned()),
+            fqdn: "app.contoso.com".to_owned(),
+            fqdn_type: "Custom Domain".to_owned(),
+            patterns: "/*".to_owned(),
+            accepted_protocols: "HTTPS".to_owned(),
+            route: "default".to_owned(),
+            origin_routing: "Default (Route)".to_owned(),
+            rule_condition: None,
+            origin_group: Some("og1".to_owned()),
+            origin_path: None,
+            origin_fqdn: None,
+            origin_host_header: Some("app.contoso.com".to_owned()),
+            origin_ip: None,
+            origin_resolution_status: "Pending DNS".to_owned(),
+            resolved_at_utc: None,
+            state: "Active".to_owned(),
+            raw_origin_target: Some("198.51.100.77".to_owned()),
+            private_link_note: Some("Private Link (Approved)".to_owned()),
+            appgw: AppGwChain::default(),
+        };
+        let unrouted = FrontDoorRouteRecord {
+            origin_resolution_status: "No Origin (Unassociated Custom Domain)".to_owned(),
+            raw_origin_target: None,
+            private_link_note: None,
+            ..routed.clone()
+        };
+        let mut routes = vec![routed, unrouted];
 
         resolve_front_door_origins(
             &mut routes,

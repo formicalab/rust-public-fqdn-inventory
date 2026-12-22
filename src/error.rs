@@ -36,18 +36,8 @@ pub enum AppError {
     Io(#[from] std::io::Error),
 
     /// Failed to generate an Excel (`.xlsx`) workbook.
-    ///
-    /// Boxed to keep `AppError` (and therefore every `Result` in the program) small.
     #[error("Excel export failed: {0}")]
-    Excel(#[from] Box<rust_xlsxwriter::XlsxError>),
-}
-
-/// Lets `?` convert a plain `rust_xlsxwriter::XlsxError` (the `#[from]` above only covers the
-/// already-boxed form).
-impl From<rust_xlsxwriter::XlsxError> for AppError {
-    fn from(err: rust_xlsxwriter::XlsxError) -> Self {
-        Self::Excel(Box::new(err))
-    }
+    Excel(#[from] rust_xlsxwriter::XlsxError),
 }
 
 /// Convenience result alias using [`AppError`].

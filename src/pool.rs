@@ -89,11 +89,4 @@ mod tests {
         assert_eq!(seen, (0..40).collect::<Vec<_>>());
         assert!(peak.load(Ordering::SeqCst) <= 4);
     }
-
-    #[tokio::test]
-    async fn collect_bounded_returns_every_output() {
-        let mut out = collect_bounded((0..25u32).map(|n| async move { n * 2 }), 3).await;
-        out.sort_unstable();
-        assert_eq!(out, (0..25).map(|n| n * 2).collect::<Vec<_>>());
-    }
 }

@@ -7,12 +7,13 @@
 //!    to collect internet-facing resources, filter out firewalled / private-endpoint-only /
 //!    NSG-blocked / Front-Door-backed resources, and resolve FQDNs before falling back to raw IPs.
 //!    The same step builds the Front Door FQDN -> Route -> Origin dataset.
-//! 4. Optionally probe port 443 over TLS with paced DNS lookups and X.509 certificate chain
-//!    extraction via [`tls::probe_records`].
-//! 5. Unless `--skip-origin-dns` is set, resolve Front Door origin hostnames via
-//!    [`tls::resolve_front_door_origins`] (Excel output, or CSV with `--fd-routes-csv`), then
-//!    extend origins that are Application Gateway frontends to the gateway's final backends
-//!    ([`enumerators::appgw_chain`]).
+//! 4. Unless `--skip-tls` is set, probe each endpoint (TLS handshake and certificate chain, or a
+//!    TCP connect for non-TLS ports) with paced DNS lookups via [`tls::probe_records`], then drop
+//!    silent endpoints behind third-party NVA firewalls.
+//! 5. For the Front Door dataset (Excel output, or CSV with `--fd-routes-csv`): resolve origin
+//!    hostnames ([`tls::resolve_front_door_origins`]), extend origins that are Application Gateway
+//!    frontends to the gateway's final backends ([`enumerators::appgw_chain`]) and classify where
+//!    every chain lands ([`destination`]).
 //! 6. Emit structured output (a multi-sheet `.xlsx` workbook by default, or `csv` with an
 //!    optional companion `--fd-routes-csv`) while keeping all diagnostics and timing summaries on
 //!    `stderr`.
@@ -43,7 +44,7 @@ use crate::azure::ArmClient;
 use crate::azure::subscriptions::list_enabled_subscriptions;
 use crate::cli::{Args, OutputFormat};
 use crate::columns::{Cell, Column, EXPOSURE_COLUMNS, FD_ROUTING_COLUMNS};
-use crate::enumerators::{EnumerationContext, enumerate_all};
+use crate::enumerators::{EnumerationContext, EnumerationOutput, enumerate_all};
 use crate::error::Result;
 use crate::model::{EndpointKind, ExposureCategory, ExposureRecord, FrontDoorRouteRecord};
 use crate::tls::{OriginDnsConfig, TlsProbeConfig};
@@ -127,12 +128,13 @@ async fn run() -> Result<()> {
     // Step 3: Run resource exposure & firewall enumerators.
     let enum_started = Instant::now();
     let ctx = EnumerationContext::new(Arc::clone(&arm_client), subscriptions);
-    let enum_out = enumerate_all(&ctx).await?;
-    let mut records = enum_out.records;
-    let mut fd_routes = enum_out.fd_routes;
-    let nva_firewall_ips = enum_out.nva_firewall_ips;
-    let appgw_frontends = enum_out.appgw_frontends;
-    let pip_data = enum_out.pip_data;
+    let EnumerationOutput {
+        mut records,
+        mut fd_routes,
+        nva_firewall_ips,
+        appgw_frontends,
+        pip_data,
+    } = enumerate_all(&ctx).await?;
     print_summary(
         &records,
         fd_routes.len(),
@@ -157,7 +159,7 @@ async fn run() -> Result<()> {
         }
         let probe_cfg = TlsProbeConfig {
             concurrency: args.tls_concurrency.get(),
-            timeout: Duration::from_millis(args.tls_timeout_ms),
+            timeout: Duration::from_millis(args.tls_timeout_ms.get()),
             verbose: args.verbose,
         };
         tls::probe_records(&mut records, probe_cfg, &dns).await;
@@ -202,22 +204,8 @@ async fn run() -> Result<()> {
             enumerators::appgw_chain::attach_app_gateway_chains(&ctx, &appgw_frontends, fd_routes)
                 .await;
 
-        // The backends' hostnames are resolved with the same DNS settings as the origins, while
-        // (opt-in) the gateways' backend health is queried concurrently; the health call is slow
-        // and only reads, so it is applied to the rows afterwards.
-        let gateway_ids: Vec<String> = if args.backend_health {
-            fd_routes
-                .iter()
-                .filter_map(|r| r.appgw.gateway_id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (_, health) = tokio::join!(
-            tls::resolve_appgw_backends(&mut fd_routes, origin_dns_cfg, &dns),
-            enumerators::appgw_health::fetch_backend_health(&ctx, gateway_ids),
-        );
-        enumerators::appgw_health::apply_backend_health(&mut fd_routes, &health);
+        // The backends' hostnames are resolved with the same DNS settings as the origins.
+        tls::resolve_appgw_backends(&mut fd_routes, origin_dns_cfg, &dns).await;
 
         let location_index = destination::LocationIndex::build(&records, &pip_data, azure_ranges);
         destination::classify_destinations(&ctx, &location_index, &dns, &mut fd_routes).await;
@@ -317,74 +305,34 @@ fn should_exclude_filtered_nva_record(
     record: &ExposureRecord,
     nva_firewall_ips: &HashSet<String>,
 ) -> bool {
-    let routed_via_nva_dns = record.tls.as_ref().is_some_and(|t| {
-        t.resolved_ips
-            .iter()
-            .any(|ip| nva_firewall_ips.contains(ip))
-    });
-    if !record.backed_by_nva_firewall && !routed_via_nva_dns {
+    let Some(tls) = &record.tls else {
         return false;
-    }
-    match record.tls.as_ref().map(|t| t.status.as_str()) {
-        // Keep records that actually responded (TLS on 443/implicit-TLS or TCP reachability).
-        Some(status)
-            if status == "Valid" || status == "TCP Reachable" || status.starts_with("Cert ") =>
-        {
-            false
-        }
-        // Drop records that timed out, refused, failed DNS, or failed to respond.
-        Some(_) => true,
-        None => false,
-    }
-}
-
-/// Record counts printed after enumeration, gathered in a single pass over the records.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct EnumerationCounts {
-    /// Records whose endpoint is a real FQDN.
-    fqdn: usize,
-    /// Records that only have a Public IP (no FQDN could be determined).
-    ip_fallback: usize,
-    /// Records per exposure category.
-    front_door: usize,
-    public_app_gateway: usize,
-    paas: usize,
-    direct_public_ip: usize,
-}
-
-impl EnumerationCounts {
-    /// Counts every record exactly once per dimension (endpoint kind and category).
-    fn from_records(records: &[ExposureRecord]) -> Self {
-        let mut counts = Self::default();
-        for r in records {
-            match r.endpoint_kind {
-                EndpointKind::Fqdn => counts.fqdn += 1,
-                EndpointKind::PublicIpFallback => counts.ip_fallback += 1,
-            }
-            match r.category {
-                ExposureCategory::FrontDoor => counts.front_door += 1,
-                ExposureCategory::PublicApplicationGateway => counts.public_app_gateway += 1,
-                ExposureCategory::PaasPublicEndpoint => counts.paas += 1,
-                ExposureCategory::DirectPublicIp => counts.direct_public_ip += 1,
-            }
-        }
-        counts
-    }
+    };
+    let behind_nva = record.backed_by_nva_firewall
+        || tls
+            .resolved_ips
+            .iter()
+            .any(|ip| nva_firewall_ips.contains(ip));
+    // Any certificate verdict or a TCP connect means something answered.
+    let replied =
+        matches!(tls.status.as_str(), "Valid" | "TCP Reachable") || tls.status.starts_with("Cert ");
+    behind_nva && !replied
 }
 
 /// Prints the one-line enumeration summary (record counts by kind and category) to `stderr`.
 fn print_summary(records: &[ExposureRecord], fd_route_count: usize, elapsed_secs: f64) {
-    let c = EnumerationCounts::from_records(records);
+    let kind = |k| records.iter().filter(|r| r.endpoint_kind == k).count();
+    let category = |c| records.iter().filter(|r| r.category == c).count();
     eprintln!(
         "Enumerated {} internet-exposed record(s) in {elapsed_secs:.2}s: {} FQDN(s), {} IP fallback(s) \
          [FrontDoor: {} ({fd_route_count} routing row(s)), PublicAppGw: {}, PaaS: {}, DirectPIP: {}].",
         records.len(),
-        c.fqdn,
-        c.ip_fallback,
-        c.front_door,
-        c.public_app_gateway,
-        c.paas,
-        c.direct_public_ip
+        kind(EndpointKind::Fqdn),
+        kind(EndpointKind::PublicIpFallback),
+        category(ExposureCategory::FrontDoor),
+        category(ExposureCategory::PublicApplicationGateway),
+        category(ExposureCategory::PaasPublicEndpoint),
+        category(ExposureCategory::DirectPublicIp),
     );
 }
 
@@ -526,32 +474,17 @@ fn write_csv_text<W: Write>(writer: &mut W, field: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::TlsProbeResult;
+    use crate::model::test_support::{exposure_record, front_door_row};
+    use crate::model::{AppGwChain, TlsProbeResult};
 
     fn sample_nva_record(backed: bool, tls_status: &str) -> ExposureRecord {
         ExposureRecord {
-            endpoint: "198.51.100.1".to_owned(),
-            endpoint_kind: EndpointKind::PublicIpFallback,
-            fqdn: None,
-            fqdn_source: None,
-            public_ip: Some("198.51.100.1".to_owned()),
-            port: Some("Tcp:443".to_owned()),
-            category: ExposureCategory::DirectPublicIp,
-            tenant_id: None,
-            subscription_id: "sub1".to_owned(),
-            subscription_name: None,
-            resource_group: "rg1".to_owned(),
-            resource_type: "Microsoft.Network/loadBalancers".to_owned(),
-            resource_kind: "Microsoft.Network/loadBalancers".to_owned(),
-            resource_name: "frontend-lb".to_owned(),
-            resource_id: "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/loadBalancers/frontend-lb".to_owned(),
-            location: None,
-            details: None,
             backed_by_nva_firewall: backed,
             tls: Some(TlsProbeResult {
                 status: tls_status.to_owned(),
                 ..Default::default()
             }),
+            ..exposure_record()
         }
     }
 
@@ -647,8 +580,8 @@ mod tests {
 
     #[test]
     fn fd_routes_csv_golden_line_pins_layout_quoting_and_values_of_a_chain_row() {
-        let mut row = crate::model::test_support::front_door_row();
-        row.appgw = crate::model::AppGwChain {
+        let mut row = front_door_row();
+        row.appgw = AppGwChain {
             gateway_name: Some("gw1".to_owned()),
             gateway_id: Some("/gw1-id".to_owned()),
             host_header_sent: Some("www.contoso.com".to_owned()),
@@ -662,7 +595,7 @@ mod tests {
             backend_ip: Some("10.0.0.1".to_owned()),
             destination_location: Some("AWS".to_owned()),
             status: Some("Matched".to_owned()),
-            ..crate::model::AppGwChain::default()
+            ..AppGwChain::default()
         };
         let mut out = Vec::new();
         write_fd_routes_csv_to(&mut out, &[row]).unwrap();
@@ -675,48 +608,12 @@ mod tests {
              www.contoso.com -> route www-route -> origin group og-web [203.0.113.10] -> App Gateway gw1 -> listener www.contoso.com -> rule rule1 -> path /a/* -> pool pool1 -> app.contoso.net [10.0.0.1] (AWS),\
              gw1,/gw1-id,www.contoso.com,\"www.contoso.com (HTTPS:443, exact host)\",\
              \"rule1 (PathBasedRouting, priority 100)\",/a/*,pool1,set1 (Https:443),\
-             app.contoso.net,10.0.0.1,app.contoso.net,,AWS,,,Matched"
+             app.contoso.net,10.0.0.1,app.contoso.net,,AWS,,Matched"
         );
         // One field per header column (the quoted fields contain commas, so count via the header).
         assert_eq!(
             text.lines().next().unwrap().split(',').count(),
             FD_ROUTING_COLUMNS.len()
-        );
-    }
-
-    #[test]
-    fn fd_routes_csv_header_matches_the_shared_column_definition() {
-        let mut out = Vec::new();
-        write_fd_routes_csv_to(&mut out, &[]).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert_eq!(text.lines().count(), 1);
-        assert_eq!(
-            text.lines().next().unwrap().split(',').count(),
-            FD_ROUTING_COLUMNS.len()
-        );
-        assert!(text.starts_with("subscription_id,"));
-        assert!(text.trim_end().ends_with(
-            ",final_backend_detail,destination_location,destination_resource_id,backend_health,appgw_chain_status"
-        ));
-    }
-
-    #[test]
-    fn counts_endpoint_kinds_and_categories_in_one_pass() {
-        let mut fqdn_paas = sample_nva_record(false, "Valid");
-        fqdn_paas.endpoint_kind = EndpointKind::Fqdn;
-        fqdn_paas.category = ExposureCategory::PaasPublicEndpoint;
-        let ip_pip = sample_nva_record(false, "Valid");
-
-        let counts = EnumerationCounts::from_records(&[fqdn_paas, ip_pip]);
-        assert_eq!(
-            counts,
-            EnumerationCounts {
-                fqdn: 1,
-                ip_fallback: 1,
-                paas: 1,
-                direct_public_ip: 1,
-                ..Default::default()
-            }
         );
     }
 

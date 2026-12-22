@@ -37,7 +37,7 @@ use crate::auth::TokenProvider;
 use crate::error::{AppError, Result};
 
 /// Base URL of the Azure Resource Manager endpoint; relative request paths are resolved against it.
-pub const ARM_BASE_URL: &str = "https://management.azure.com";
+const ARM_BASE_URL: &str = "https://management.azure.com";
 
 /// Maximum number of retries per request (so at most `MAX_RETRIES + 1` attempts).
 const MAX_RETRIES: usize = 6;
@@ -48,18 +48,6 @@ const BASE_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Total timeout for one HTTP request, covering connect, send and reading the whole body.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Polling interval for long-running operations whose responses carry no `Retry-After`.
-const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
-
-/// A successful (2xx) response whose body has been fully buffered but not parsed.
-struct RawResponse {
-    /// HTTP status (`200`, `202`, ...).
-    status: StatusCode,
-    /// Response headers (`Location` / `Retry-After` drive long-running operation polling).
-    headers: HeaderMap,
-    /// The complete response body (empty for most `202` responses).
-    body: bytes::Bytes,
-}
 
 /// Shared asynchronous HTTP client for Azure Resource Manager (ARM) and Resource Graph REST calls.
 ///
@@ -180,82 +168,21 @@ impl ArmClient {
         self.send_json(Method::POST, path_or_url, Some(body)).await
     }
 
-    /// POSTs to an ARM *action* that runs as a long-running operation and returns its final JSON.
+    /// Core request loop shared by all verbs: authenticates, bounds concurrency, retries
+    /// transient failures and deserializes the JSON body of the first successful (2xx) response
+    /// (see the module docs for the lifecycle).
     ///
-    /// ARM answers such actions with `202 Accepted` and a `Location` header; the result is
-    /// obtained by polling that URL (`202` = still running, `200` = done) with the `Retry-After`
-    /// delay (5s when absent). A direct `200` is accepted too. Fails with an I/O error when the
-    /// operation does not finish within `max_wait`. Transient failures of each request
-    /// are retried like every other call; `403` and other client errors are returned immediately.
-    pub async fn post_long_running<T: DeserializeOwned>(
-        &self,
-        path_or_url: &str,
-        max_wait: Duration,
-    ) -> Result<T> {
-        let deadline = tokio::time::Instant::now() + max_wait;
-        let first = self
-            .send_raw::<()>(Method::POST, &resolve_arm_url(path_or_url), None)
-            .await?;
-        if first.status == StatusCode::OK {
-            return Ok(serde_json::from_slice(&first.body)?);
-        }
-        let Some(poll_url) = first
-            .headers
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-        else {
-            return Err(AppError::from(std::io::Error::other(format!(
-                "long-running operation returned {} without a Location header",
-                first.status
-            ))));
-        };
-
-        let mut wait = parse_retry_after_header(&first.headers).unwrap_or(DEFAULT_POLL_INTERVAL);
-        loop {
-            if tokio::time::Instant::now() + wait > deadline {
-                return Err(AppError::from(std::io::Error::other(format!(
-                    "long-running operation did not finish within {}s",
-                    max_wait.as_secs()
-                ))));
-            }
-            tokio::time::sleep(wait).await;
-            let polled = self.send_raw::<()>(Method::GET, &poll_url, None).await?;
-            if polled.status == StatusCode::OK {
-                return Ok(serde_json::from_slice(&polled.body)?);
-            }
-            wait = parse_retry_after_header(&polled.headers).unwrap_or(DEFAULT_POLL_INTERVAL);
-        }
-    }
-
-    /// Sends a request through [`Self::send_raw`] and deserializes the JSON body.
+    /// Retried: HTTP `429`, `408` and every `5xx`, plus transport errors (timeouts, connection
+    /// failures, connection resets while sending or while reading the body). Any other status
+    /// (e.g. `401`, `403`, `404`) is returned immediately as [`AppError::AzureApi`] carrying the
+    /// response body. After `MAX_RETRIES` retries the last failure is returned.
     async fn send_json<B: Serialize + Sync, T: DeserializeOwned>(
         &self,
         method: Method,
         path_or_url: &str,
         body: Option<&B>,
     ) -> Result<T> {
-        let raw = self
-            .send_raw(method, &resolve_arm_url(path_or_url), body)
-            .await?;
-        Ok(serde_json::from_slice(&raw.body)?)
-    }
-
-    /// Core request loop shared by all verbs: authenticates, bounds concurrency, retries
-    /// transient failures and returns the first successful (2xx) response unparsed (see the
-    /// module docs for the lifecycle).
-    ///
-    /// Retried: HTTP `429`, `408` and every `5xx`, plus transport errors (timeouts, connection
-    /// failures, connection resets while sending or while reading the body). Any other status
-    /// (e.g. `401`, `403`, `404`) is returned immediately as [`AppError::AzureApi`] carrying the
-    /// response body. After `MAX_RETRIES` retries the last failure is returned.
-    async fn send_raw<B: Serialize + Sync>(
-        &self,
-        method: Method,
-        url: &str,
-        body: Option<&B>,
-    ) -> Result<RawResponse> {
-        let url = url.to_owned();
+        let url = resolve_arm_url(path_or_url);
 
         for attempt in 0..=MAX_RETRIES {
             // Cheap in the common case: the provider returns its cached token.
@@ -283,17 +210,10 @@ impl ArmClient {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
-                        let headers = resp.headers().clone();
                         // Buffer the whole body first (instead of `resp.json()`) so a connection
                         // dropped mid-download is retried like any other transport error.
                         match resp.bytes().await {
-                            Ok(body) => {
-                                return Ok(RawResponse {
-                                    status,
-                                    headers,
-                                    body,
-                                });
-                            }
+                            Ok(body) => return Ok(serde_json::from_slice(&body)?),
                             Err(err)
                                 if is_transient_transport_error(&err) && attempt < MAX_RETRIES =>
                             {

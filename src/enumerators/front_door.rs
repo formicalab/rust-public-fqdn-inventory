@@ -1,12 +1,12 @@
 //! Azure Front Door enumerator (Standard/Premium and non-migrated Classic profiles).
 //!
-//! Standard/Premium profiles and `afdEndpoints` are fetched via Azure Resource Graph, while
-//! `customDomains`, `originGroups`/`origins`, `routes` and the referenced `ruleSets`/`rules` are
-//! fetched concurrently via ARM REST. Classic profiles carry their routing rules and rules engines
-//! inline (ARG), with a REST fallback for rules engines.
+//! Azure Resource Graph returns the Standard/Premium profiles, their `afdEndpoints` and the Classic
+//! profiles (routing configuration inline). The remaining Standard/Premium objects
+//! (`customDomains`, `originGroups`/`origins`, `routes`, referenced `ruleSets`/`rules`) and, when
+//! ARG omits them, Classic `rulesEngines` come from ARM REST.
 //!
 //! The module produces three outputs:
-//! 1. `Public Exposure` records for enabled Front Door FQDNs.
+//! 1. `Public Exposure` records for Front Door FQDNs.
 //! 2. [`FrontDoorOriginIndex`], so [`crate::enumerators::app_gateway`] can exclude Application
 //!    Gateways fronted by Front Door (by origin hostname, Public IP, Private Link resource ID, or
 //!    shared FQDN).
@@ -25,16 +25,14 @@
 //!   `ArmClient` concurrency semaphore, so extra tasks simply queue.
 //! * **Process phase** (`process_front_doors`): synchronous and CPU-only. It turns the raw
 //!   payloads into the three outputs above.
-//! * **Row building**: both profile flavors share the same row plumbing (`ProfileRows`,
-//!   `RouteTarget`, `emit_origin_rows`, `GroupedRuleOverride`); only the indexing of the source
+//! * **Shared by both flavors**: origin indexing and row building (`OriginSource`, `ProfileRows`,
+//!   `RouteTarget`, `emit_origin_rows`, `GroupedRuleOverride`); only the parsing of the source
 //!   payload (typed DTOs for Standard/Premium, raw JSON for Classic) differs.
 //! * **Rule evaluation**: rule conditions are compiled once per rule (`CompiledCondition`) so the
 //!   per-FQDN/per-route evaluation never re-parses JSON or re-normalizes strings.
 
-use std::borrow::{Borrow, Cow};
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,19 +41,18 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::azure::{ArmClient, resource_graph};
-use crate::enumerators::EnumerationContext;
 use crate::enumerators::dns::DnsIndex;
-use crate::error::{AppError, Result};
+use crate::enumerators::{EnumerationContext, json_items, properties_of};
+use crate::error::Result;
 use crate::model::{
     AppGwChain, EndpointKind, ExposureCategory, ExposureRecord, FrontDoorRouteRecord,
     format_resource_kind, normalize_fqdn, normalize_resource_id,
 };
 
-/// ARG query returning, in one round trip, every object the ARM phase needs as a starting point:
-/// Standard/Premium profiles, their `afdEndpoints`, and non-migrated/non-deleting Classic
-/// profiles. Classic profiles project their routing-relevant sub-collections inline (so no
-/// per-profile REST call is usually needed); Standard/Premium rows only keep the few properties
-/// needed to build `afdEndpoints` and the profile itself.
+/// ARG query returning, in one round trip, the starting points of both flavors: Standard/Premium
+/// profiles, their `afdEndpoints`, and Classic profiles that are neither migrated nor being
+/// deleted. Classic rows project their routing sub-collections inline, so they usually need no
+/// REST call.
 const FRONT_DOOR_KQL: &str = r#"
 resources
 | where (type =~ 'microsoft.cdn/profiles' and tostring(sku.name) has 'AzureFrontDoor')
@@ -71,9 +68,7 @@ resources
     name,
     type,
     subscriptionId,
-    tenantId,
     resourceGroup,
-    location,
     skuName = tostring(sku.name),
     properties = iff(
         type =~ 'microsoft.network/frontdoors',
@@ -97,6 +92,16 @@ resources
 const AFD_API_VERSION: &str = "2024-02-01";
 /// ARM API version used for the Classic (`Microsoft.Network/frontDoors`) `rulesEngines` fallback call.
 const CLASSIC_FD_API_VERSION: &str = "2021-06-01";
+/// Failed listings printed without `--verbose` before only the total is reported.
+const MAX_LISTING_WARNINGS: usize = 10;
+/// Status of a row whose origins ARM would not list.
+const STATUS_ORIGINS_UNLISTED: &str = "No Origin (Origin Listing Failed)";
+/// `Origin Routing` of an FQDN whose route may be among unlisted ones.
+const ROUTING_ROUTES_UNLISTED: &str = "Routes Not Listed";
+/// Origin status of such a row.
+const STATUS_ROUTES_UNLISTED: &str = "No Origin (Route Listing Failed)";
+/// State of such a row, unless a layer above the route already disables it.
+const STATE_ROUTES_UNLISTED: &str = "Unknown (Routes Not Listed)";
 
 // ---------------------------------------------------------------------------------------------
 // Small shared helpers
@@ -131,19 +136,6 @@ fn string_values(value: Option<&Value>) -> Vec<&str> {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default()
-}
-
-/// Allocation-free variant of [`normalize_fqdn`] for lookups: borrows the input when it is
-/// already lowercase and only allocates when a lowercase copy is required.
-fn normalize_fqdn_cow(raw: &str) -> Option<Cow<'_, str>> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() {
-        None
-    } else if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Some(Cow::Owned(trimmed.to_ascii_lowercase()))
-    } else {
-        Some(Cow::Borrowed(trimmed))
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -188,33 +180,31 @@ impl FrontDoorOriginIndex {
 
     /// `true` when `host_or_ip` (case/trailing-dot insensitive) is an enabled Front Door origin.
     pub fn targets_host(&self, host_or_ip: &str) -> bool {
-        normalize_fqdn_cow(host_or_ip).is_some_and(|h| self.origin_hosts.contains(h.as_ref()))
+        normalize_fqdn(host_or_ip).is_some_and(|h| self.origin_hosts.contains(&h))
     }
 
     /// `true` when `resource_id` is, or is the parent of, a Private Link target of any origin.
     pub fn targets_resource_id(&self, resource_id: &str) -> bool {
         let norm = normalize_resource_id(resource_id);
-        if self.private_link_resource_ids.contains(&norm) {
-            return true;
-        }
         // Private Link targets on App Gateway may reference a subresource ID under the gateway
         // (`<gateway id>/privateLinkConfigurations/<name>`), so also match on `<id>/` prefixes.
         self.private_link_resource_ids.iter().any(|id| {
             id.strip_prefix(norm.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
     }
 
     /// `true` when `fqdn` (case/trailing-dot insensitive) is served directly by Front Door.
     pub fn exposes_fqdn(&self, fqdn: &str) -> bool {
-        normalize_fqdn_cow(fqdn).is_some_and(|f| self.front_door_fqdns.contains(f.as_ref()))
+        normalize_fqdn(fqdn).is_some_and(|f| self.front_door_fqdns.contains(&f))
     }
 }
 
 /// Everything [`process_front_doors`] produces for the rest of the pipeline.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FrontDoorDiscovery {
-    /// `Public Exposure` records: one per enabled Front Door FQDN (plus its Azure DNS CNAME aliases).
+    /// `Public Exposure` records: one per Front Door FQDN (custom domains, enabled default
+    /// endpoints / frontends, and their Azure DNS CNAME aliases).
     pub records: Vec<ExposureRecord>,
     /// FQDN -> route -> origin mapping rows, already deduplicated and sorted.
     pub fd_routes: Vec<FrontDoorRouteRecord>,
@@ -230,43 +220,49 @@ pub struct FrontDoorDiscovery {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FrontDoorRow {
+    /// ARM resource ID.
     id: String,
+    /// Resource name.
     name: String,
+    /// ARM resource type; tells the three row kinds apart.
     #[serde(rename = "type")]
     resource_type: String,
+    /// Owning subscription ID.
     subscription_id: String,
-    tenant_id: Option<String>,
+    /// Owning resource group.
     resource_group: String,
-    location: Option<String>,
     /// `Standard_AzureFrontDoor` / `Premium_AzureFrontDoor`; empty for Classic.
     #[serde(default)]
     sku_name: String,
     /// Projected sub-set of ARM `properties` (see [`FRONT_DOOR_KQL`]).
     #[serde(default)]
     properties: Value,
+    /// Set for a Classic profile whose rules engines could not be listed.
+    #[serde(skip)]
+    rules_engines_unlisted: bool,
 }
 
 /// A Standard/Premium `afdEndpoint` (parsed from an ARG row).
 #[derive(Debug)]
 struct AfdEndpoint {
+    /// ARM resource ID.
     id: String,
+    /// Endpoint name.
     name: String,
-    properties: AfdEndpointProperties,
-}
-
-/// Subset of `afdEndpoint.properties`.
-#[derive(Debug, Default)]
-struct AfdEndpointProperties {
     /// Default `*.azurefd.net` hostname of the endpoint.
     host_name: Option<String>,
+    /// `Enabled` / `Disabled`.
     enabled_state: Option<String>,
 }
 
 /// A Standard/Premium custom domain (ARM `customDomains` list item).
 #[derive(Debug, Deserialize)]
 struct AfdCustomDomain {
+    /// ARM resource ID, referenced by routes.
     id: String,
+    /// Resource name (not the hostname).
     name: String,
+    /// Domain settings.
     #[serde(default)]
     properties: AfdCustomDomainProperties,
 }
@@ -275,6 +271,7 @@ struct AfdCustomDomain {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AfdCustomDomainProperties {
+    /// Public hostname of the domain.
     host_name: Option<String>,
     /// e.g. `Approved`, `Pending`, `TimedOut`, `Rejected`, `Expired`.
     domain_validation_state: Option<String>,
@@ -283,13 +280,16 @@ struct AfdCustomDomainProperties {
 /// A Standard/Premium origin group (ARM `originGroups` list item); its origins are fetched separately.
 #[derive(Debug, Deserialize)]
 struct AfdOriginGroup {
+    /// ARM resource ID, referenced by routes and rules.
     id: String,
+    /// Origin group name.
     name: String,
 }
 
 /// A Standard/Premium origin (ARM `originGroups/{og}/origins` list item).
 #[derive(Debug, Deserialize)]
 struct AfdOrigin {
+    /// Origin settings.
     #[serde(default)]
     properties: AfdOriginProperties,
 }
@@ -298,11 +298,17 @@ struct AfdOrigin {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AfdOriginProperties {
+    /// Backend hostname or IP address.
     host_name: Option<String>,
+    /// Host header sent to the origin; unset means the request host is forwarded.
     origin_host_header: Option<String>,
+    /// Port used for HTTP to the origin.
     http_port: Option<u16>,
+    /// Port used for HTTPS to the origin.
     https_port: Option<u16>,
+    /// `Enabled` / `Disabled`.
     enabled_state: Option<String>,
+    /// Private Link connection, when the origin is reached privately.
     shared_private_link_resource: Option<SharedPrivateLinkResource>,
 }
 
@@ -310,7 +316,9 @@ struct AfdOriginProperties {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SharedPrivateLinkResource {
+    /// Target resource of the connection.
     private_link: Option<ResourceRef>,
+    /// Azure region of the Private Link connection.
     private_link_location: Option<String>,
     /// Connection approval status (e.g. `Approved`, `Pending`).
     status: Option<String>,
@@ -319,13 +327,16 @@ struct SharedPrivateLinkResource {
 /// ARM `{ "id": ... }` cross-reference object.
 #[derive(Debug, Deserialize)]
 struct ResourceRef {
+    /// ARM resource ID of the referenced object.
     id: Option<String>,
 }
 
 /// A Standard/Premium route (ARM `afdEndpoints/{ep}/routes` list item).
 #[derive(Debug, Deserialize)]
 struct AfdRoute {
+    /// Route name.
     name: String,
+    /// Route settings.
     #[serde(default)]
     properties: AfdRouteProperties,
 }
@@ -339,23 +350,31 @@ struct AfdRouteProperties {
     custom_domains: Vec<ResourceRef>,
     /// `Enabled`/`Disabled`: whether the endpoint's default `*.azurefd.net` name also reaches this route.
     link_to_default_domain: Option<String>,
+    /// Request path patterns served by the route.
     #[serde(default)]
     patterns_to_match: Vec<String>,
+    /// Accepted client protocols (`Http`, `Https`).
     #[serde(default)]
     supported_protocols: Vec<String>,
+    /// `Enabled` when HTTP requests are redirected to HTTPS.
     https_redirect: Option<String>,
+    /// Path prefix added to requests forwarded to the origin.
     origin_path: Option<String>,
     /// Default origin group (ARM requires one even when rules always override or redirect).
     origin_group: Option<ResourceRef>,
+    /// Attached Rule Sets, in evaluation order.
     #[serde(default)]
     rule_sets: Vec<ResourceRef>,
+    /// `Enabled` / `Disabled`.
     enabled_state: Option<String>,
 }
 
 /// A rule of a Rule Set (ARM `ruleSets/{rs}/rules` list item).
 #[derive(Debug, Deserialize)]
 struct AfdRule {
+    /// Rule name.
     name: String,
+    /// Rule definition.
     #[serde(default)]
     properties: AfdRuleProperties,
 }
@@ -367,19 +386,24 @@ struct AfdRuleProperties {
     /// Evaluation order inside the rule set (ascending).
     #[serde(default)]
     order: i32,
+    /// Match conditions; all of them must hold.
     #[serde(default)]
     conditions: Vec<AfdRuleCondition>,
+    /// Actions applied to matching requests.
     #[serde(default)]
     actions: Vec<AfdRuleAction>,
     /// `Continue` or `Stop`: whether later rules still run after this one matched.
     match_processing_behavior: Option<String>,
+    /// `Enabled` / `Disabled`.
     enabled_state: Option<String>,
 }
 
 /// A rule condition; the shape of `parameters` depends on `name` (`UrlPath`, `HostName`, ...).
 #[derive(Debug, Deserialize)]
 struct AfdRuleCondition {
+    /// Request attribute inspected.
     name: String,
+    /// Operator and operands.
     #[serde(default)]
     parameters: Value,
 }
@@ -387,7 +411,9 @@ struct AfdRuleCondition {
 /// A rule action; the shape of `parameters` depends on `name` (`UrlRedirect`, `UrlRewrite`, ...).
 #[derive(Debug, Deserialize)]
 struct AfdRuleAction {
+    /// Action type.
     name: String,
+    /// Settings of the action.
     #[serde(default)]
     parameters: Value,
 }
@@ -395,17 +421,43 @@ struct AfdRuleAction {
 /// A Rule Set with its rules already sorted by `order`.
 #[derive(Debug)]
 struct AfdRuleSetDetails {
+    /// Rule Set name.
     name: String,
+    /// Rules in evaluation order.
     rules: Vec<AfdRule>,
+}
+
+/// Origin groups / backend pools keyed by normalized ID: `id -> (name, origins)`.
+type OriginGroups<O> = HashMap<String, (String, Vec<O>)>;
+
+/// Child collections of one profile that ARM would not list. Rows that depend on them are marked,
+/// so a failed call is not mistaken for missing or empty configuration.
+#[derive(Debug, Default)]
+struct ListingFailures {
+    /// The custom domains could not be listed, so their FQDNs are absent from the report.
+    custom_domains: bool,
+    /// Normalized IDs of endpoints whose routes could not be listed.
+    endpoint_routes: HashSet<String>,
+    /// Normalized IDs of origin groups whose origins could not be listed.
+    origin_groups: HashSet<String>,
+    /// Normalized ID -> name of Rule Sets whose rules could not be listed.
+    rule_sets: HashMap<String, String>,
+    /// One warning per failed call.
+    messages: Vec<String>,
 }
 
 /// Everything fetched for one Standard/Premium profile.
 struct AfdProfileDetails {
+    /// What could not be listed.
+    failures: ListingFailures,
+    /// The profile's ARG row.
     row: FrontDoorRow,
+    /// The profile's endpoints, in ARG order.
     endpoints: Vec<AfdEndpoint>,
+    /// Custom domains, in ARM order.
     custom_domains: Vec<AfdCustomDomain>,
-    /// Keyed by normalized `originGroup.id` -> `(originGroupName, origins)`.
-    origin_groups: HashMap<String, (String, Vec<AfdOrigin>)>,
+    /// Origin groups with their origins.
+    origin_groups: OriginGroups<AfdOrigin>,
     /// Keyed by normalized `afdEndpoint.id` -> `routes`.
     routes_by_endpoint: HashMap<String, Vec<AfdRoute>>,
     /// Keyed by normalized `ruleSet.id` -> rule set details (only rule sets referenced by a route).
@@ -424,7 +476,9 @@ pub struct FrontDoorArgData {
 
 /// Opaque result of the ARM phase (see [`fetch_front_door_arm_details`]).
 pub struct FrontDoorRawData {
+    /// Classic profiles, with rules engines filled in.
     classic: Vec<FrontDoorRow>,
+    /// Standard/Premium profiles.
     afd_profiles: Vec<AfdProfileDetails>,
 }
 
@@ -467,10 +521,8 @@ pub async fn fetch_front_door_arg_data(ctx: &EnumerationContext) -> Result<Front
                 .map(|(profile_id, _)| normalize_resource_id(profile_id));
             if let Some(profile_key) = profile_key {
                 let endpoint = AfdEndpoint {
-                    properties: AfdEndpointProperties {
-                        host_name: json_str(&row.properties, "hostName").map(str::to_owned),
-                        enabled_state: json_str(&row.properties, "enabledState").map(str::to_owned),
-                    },
+                    host_name: json_str(&row.properties, "hostName").map(str::to_owned),
+                    enabled_state: json_str(&row.properties, "enabledState").map(str::to_owned),
                     id: row.id,
                     name: row.name,
                 };
@@ -491,7 +543,8 @@ pub async fn fetch_front_door_arg_data(ctx: &EnumerationContext) -> Result<Front
     })
 }
 
-/// Phase 1b: Concurrently fetches `customDomains` and `originGroups`/`origins` for Standard/Premium profiles.
+/// Phase 1b: Concurrently fetches the ARM details of every Standard/Premium profile (see
+/// [`fetch_afd_profile_details`]).
 ///
 /// Classic profiles are passed through; only those that reference a rules engine without ARG
 /// having projected it get an extra `rulesEngines` REST call.
@@ -523,13 +576,22 @@ pub async fn fetch_front_door_arm_details(
                     row.id
                 );
                 let mut updated = row;
-                // A failed fallback fetch simply leaves the profile without rules engines.
-                if let Ok(engines) = client.get_all_pages::<Value>(&path).await
-                    && let Some(obj) = updated.properties.as_object_mut()
-                {
-                    obj.insert("rulesEngines".to_owned(), Value::Array(engines));
-                }
-                updated
+                let failure = match client.get_all_pages::<Value>(&path).await {
+                    Ok(engines) => {
+                        if let Some(obj) = updated.properties.as_object_mut() {
+                            obj.insert("rulesEngines".to_owned(), Value::Array(engines));
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        updated.rules_engines_unlisted = true;
+                        Some(format!(
+                            "Failed to list rules engines for Front Door profile '{}': {err}",
+                            updated.name
+                        ))
+                    }
+                };
+                (updated, failure)
             });
         } else {
             classic.push(row);
@@ -537,35 +599,43 @@ pub async fn fetch_front_door_arm_details(
     }
 
     let mut afd_profiles = Vec::new();
-    let mut failed_profiles = 0usize;
+    let mut failures = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok(Ok(details)) => afd_profiles.push(details),
-            Ok(Err((profile_name, err))) => {
-                failed_profiles += 1;
-                // Only the first few failures are printed unless `--verbose` is set, to avoid
-                // flooding the console when a permission problem hits every profile.
-                if ctx.client.is_verbose() || failed_profiles <= 3 {
-                    eprintln!(
-                        "[warn] Failed to enumerate Front Door profile '{profile_name}': {err}"
-                    );
-                }
+            Ok(mut details) => {
+                failures.append(&mut details.failures.messages);
+                afd_profiles.push(details);
             }
-            Err(join_err) => {
-                failed_profiles += 1;
-                eprintln!("[warn] Front Door worker panicked: {join_err}");
-            }
+            Err(join_err) => failures.push(format!("Front Door worker panicked: {join_err}")),
         }
     }
     while let Some(joined) = classic_tasks.join_next().await {
-        if let Ok(row) = joined {
+        if let Ok((row, failure)) = joined {
+            failures.extend(failure);
             classic.push(row);
         }
     }
 
+    // Always reported: the affected rows are marked, but the report is incomplete. Only the first
+    // few are printed without `--verbose`, as a permission problem can hit every profile.
+    let shown = if ctx.client.is_verbose() {
+        failures.len()
+    } else {
+        MAX_LISTING_WARNINGS
+    };
+    for failure in failures.iter().take(shown) {
+        eprintln!("[warn] {failure}");
+    }
+    if !failures.is_empty() {
+        eprintln!(
+            "[warn] {} Front Door listing(s) failed: the Front Door data is incomplete (affected rows say what was not listed).",
+            failures.len()
+        );
+    }
+
     if ctx.client.is_verbose() {
         eprintln!(
-            "[front_door] Fetched {} Standard/Premium + {} Classic profile(s) ({failed_profiles} failed) in {:.2}s",
+            "[front_door] Fetched {} Standard/Premium + {} Classic profile(s) in {:.2}s",
             afd_profiles.len(),
             classic.len(),
             started.elapsed().as_secs_f64()
@@ -584,16 +654,22 @@ pub async fn fetch_front_door_arm_details(
 ///
 /// Custom domains, origin groups and per-endpoint routes are requested concurrently. Rule Sets
 /// can only be requested once the routes are known (only referenced Rule Sets are fetched, so
-/// unattached ones cost zero calls). A failure to list custom domains or origin groups fails the
-/// whole profile (`Err((profile name, cause))`); failures on routes, origins or rules degrade
-/// gracefully to "nothing found" for that part.
+/// unattached ones cost zero calls). A failed listing never drops the profile: it is recorded in
+/// [`ListingFailures`] and the rest is still mapped.
 async fn fetch_afd_profile_details(
     client: Arc<ArmClient>,
     row: FrontDoorRow,
     endpoints: Vec<AfdEndpoint>,
-) -> std::result::Result<AfdProfileDetails, (String, AppError)> {
+) -> AfdProfileDetails {
     let domains_path = format!("{}/customDomains?api-version={AFD_API_VERSION}", row.id);
     let origin_groups_path = format!("{}/originGroups?api-version={AFD_API_VERSION}", row.id);
+    let mut failures = ListingFailures::default();
+    let warning = |what: &str, err: &dyn std::fmt::Display| {
+        format!(
+            "Failed to list {what} for Front Door profile '{}': {err}",
+            row.name
+        )
+    };
 
     // Routes are listed per endpoint; start them right away so they overlap with the other calls.
     let mut route_tasks = JoinSet::new();
@@ -624,11 +700,15 @@ async fn fetch_afd_profile_details(
         }
         Result::Ok(origin_tasks)
     };
-    let (custom_domains, mut origin_tasks) = tokio::try_join!(
+    let (custom_domains, origin_tasks) = tokio::join!(
         client.get_all_pages::<AfdCustomDomain>(&domains_path),
         fetch_origins,
-    )
-    .map_err(|err| (row.name.clone(), err))?;
+    );
+    let custom_domains = custom_domains.unwrap_or_else(|err| {
+        failures.custom_domains = true;
+        failures.messages.push(warning("custom domains", &err));
+        Vec::new()
+    });
 
     let mut routes_by_endpoint: HashMap<String, Vec<AfdRoute>> = HashMap::new();
     while let Some(joined) = route_tasks.join_next().await {
@@ -636,13 +716,9 @@ async fn fetch_afd_profile_details(
             Ok((ep_id_norm, Ok(routes))) => {
                 routes_by_endpoint.insert(ep_id_norm, routes);
             }
-            Ok((_, Err(err))) => {
-                if client.is_verbose() {
-                    eprintln!(
-                        "[warn] Failed to list routes for Front Door profile '{}': {err}",
-                        row.name
-                    );
-                }
+            Ok((ep_id_norm, Err(err))) => {
+                failures.messages.push(warning("routes", &err));
+                failures.endpoint_routes.insert(ep_id_norm);
             }
             Err(_) => {}
         }
@@ -672,26 +748,27 @@ async fn fetch_afd_profile_details(
         });
     }
 
-    let mut origin_groups_map: HashMap<String, (String, Vec<AfdOrigin>)> = HashMap::new();
-    while let Some(joined) = origin_tasks.join_next().await {
-        match joined {
-            Ok((og_id_norm, og_name, Ok(batch))) => {
-                origin_groups_map.insert(og_id_norm, (og_name, batch));
-            }
-            Ok((og_id_norm, og_name, Err(err))) => {
-                if client.is_verbose() {
-                    eprintln!(
-                        "[warn] Failed to list origins for Front Door profile '{}' group '{og_name}': {err}",
-                        row.name
-                    );
+    let mut origin_groups_map = OriginGroups::new();
+    let group_list_error = match origin_tasks {
+        Ok(mut origin_tasks) => {
+            while let Some(joined) = origin_tasks.join_next().await {
+                match joined {
+                    Ok((og_id_norm, og_name, Ok(batch))) => {
+                        origin_groups_map.insert(og_id_norm, (og_name, batch));
+                    }
+                    Ok((og_id_norm, og_name, Err(err))) => {
+                        let what = format!("origins of group '{og_name}'");
+                        failures.messages.push(warning(&what, &err));
+                        failures.origin_groups.insert(og_id_norm.clone());
+                        origin_groups_map.insert(og_id_norm, (og_name, Vec::new()));
+                    }
+                    Err(_) => {}
                 }
-                // Keep the group (with no origins) so routes pointing at it show `Empty Origin Group`
-                // instead of `Missing Origin Group`.
-                origin_groups_map.insert(og_id_norm, (og_name, Vec::new()));
             }
-            Err(_) => {}
+            None
         }
-    }
+        Err(err) => Some(err),
+    };
 
     let mut rule_sets: HashMap<String, AfdRuleSetDetails> = HashMap::new();
     while let Some(joined) = ruleset_tasks.join_next().await {
@@ -707,26 +784,45 @@ async fn fetch_afd_profile_details(
                     },
                 );
             }
-            Ok((_, rs_name, Err(err))) => {
-                if client.is_verbose() {
-                    eprintln!(
-                        "[warn] Failed to list rules for Front Door profile '{}' ruleSet '{rs_name}': {err}",
-                        row.name
-                    );
-                }
+            Ok((rs_id_norm, rs_name, Err(err))) => {
+                let what = format!("rules of Rule Set '{rs_name}'");
+                failures.messages.push(warning(&what, &err));
+                failures.rule_sets.insert(rs_id_norm, rs_name);
             }
             Err(_) => {}
         }
     }
 
-    Ok(AfdProfileDetails {
+    // Without the group list, every group a route or rule points at is unlisted, not missing.
+    if let Some(err) = group_list_error {
+        failures.messages.push(warning("origin groups", &err));
+        let route_groups = routes_by_endpoint
+            .values()
+            .flatten()
+            .filter_map(|r| r.properties.origin_group.as_ref()?.id.as_deref())
+            .map(normalize_resource_id);
+        let rule_groups = rule_sets
+            .values()
+            .flat_map(|rs| rs.rules.iter().filter_map(compile_afd_rule))
+            .filter_map(|rule| match rule.effect {
+                RuleEffect::OverrideOriginGroups(ids) => Some(ids),
+                RuleEffect::Redirect(_) => None,
+            })
+            .flatten();
+        failures
+            .origin_groups
+            .extend(route_groups.chain(rule_groups));
+    }
+
+    AfdProfileDetails {
+        failures,
         row,
         endpoints,
         custom_domains,
         origin_groups: origin_groups_map,
         routes_by_endpoint,
         rule_sets,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -741,48 +837,28 @@ pub fn process_front_doors(
     raw: FrontDoorRawData,
     dns: &DnsIndex,
 ) -> FrontDoorDiscovery {
-    let mut records = Vec::new();
-    let mut fd_routes = Vec::new();
-    let mut origin_index = FrontDoorOriginIndex::default();
+    let mut found = FrontDoorDiscovery::default();
 
     for row in raw.classic {
-        process_classic_front_door(
-            ctx,
-            dns,
-            row,
-            &mut records,
-            &mut fd_routes,
-            &mut origin_index,
-        );
+        process_classic_front_door(ctx, dns, row, &mut found);
     }
     for details in raw.afd_profiles {
-        process_afd_profile(
-            ctx,
-            dns,
-            details,
-            &mut records,
-            &mut fd_routes,
-            &mut origin_index,
-        );
+        process_afd_profile(ctx, dns, details, &mut found);
     }
 
-    deduplicate_and_sort_fd_routes(&mut fd_routes);
+    deduplicate_and_sort_fd_routes(&mut found.fd_routes);
 
     if ctx.client.is_verbose() {
         eprintln!(
             "[front_door] Collected {} FQDN exposure record(s), {} route/origin mapping row(s), {} origin host(s), {} Private Link target(s)",
-            records.len(),
-            fd_routes.len(),
-            origin_index.origin_hosts.len(),
-            origin_index.private_link_resource_ids.len(),
+            found.records.len(),
+            found.fd_routes.len(),
+            found.origin_index.origin_hosts.len(),
+            found.origin_index.private_link_resource_ids.len(),
         );
     }
 
-    FrontDoorDiscovery {
-        records,
-        fd_routes,
-        origin_index,
-    }
+    found
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -842,7 +918,6 @@ fn push_exposure_records(
             public_ip: None,
             port: Some("TCP:443".to_owned()),
             category: ExposureCategory::FrontDoor,
-            tenant_id: row.tenant_id.clone(),
             subscription_id: row.subscription_id.clone(),
             subscription_name: subscription_name.map(str::to_owned),
             resource_group: row.resource_group.clone(),
@@ -850,7 +925,6 @@ fn push_exposure_records(
             resource_kind: resource_kind.to_owned(),
             resource_name: row.name.clone(),
             resource_id: row.id.clone(),
-            location: row.location.clone(),
             details: Some(detail),
             tls: None,
             backed_by_nva_firewall: false,
@@ -858,30 +932,25 @@ fn push_exposure_records(
     }
 }
 
-/// Adds the enabled origins of a Standard/Premium profile to the App Gateway exclusion index
-/// (origin hostnames, origin host headers and Private Link targets). Disabled origins are skipped
-/// because they do not receive traffic.
-fn index_afd_origins(details: &AfdProfileDetails, origin_index: &mut FrontDoorOriginIndex) {
-    for (_, origins) in details.origin_groups.values() {
-        for origin in origins {
-            let props = &origin.properties;
-            if is_disabled(props.enabled_state.as_deref()) {
-                continue;
-            }
-            if let Some(host) = props.host_name.as_deref() {
-                origin_index.insert_origin_host(host);
-            }
-            if let Some(host_hdr) = props.origin_host_header.as_deref() {
-                origin_index.insert_origin_host(host_hdr);
-            }
-            if let Some(pl_id) = props
-                .shared_private_link_resource
-                .as_ref()
-                .and_then(|spl| spl.private_link.as_ref())
-                .and_then(|pl| pl.id.as_deref())
-            {
-                origin_index.insert_private_link_target(pl_id);
-            }
+/// Adds the enabled origins of one profile to the App Gateway exclusion index (hostnames, host
+/// headers and Private Link targets). Disabled origins are skipped: they receive no traffic.
+fn index_origins<O: OriginSource>(
+    groups: &OriginGroups<O>,
+    origin_index: &mut FrontDoorOriginIndex,
+) {
+    for view in groups
+        .values()
+        .flat_map(|(_, origins)| origins)
+        .map(O::view)
+    {
+        if !view.enabled {
+            continue;
+        }
+        for host in [view.host, view.host_header].into_iter().flatten() {
+            origin_index.insert_origin_host(host);
+        }
+        if let Some(id) = view.private_link_id {
+            origin_index.insert_private_link_target(id);
         }
     }
 }
@@ -891,9 +960,7 @@ fn process_afd_profile(
     ctx: &EnumerationContext,
     dns: &DnsIndex,
     details: AfdProfileDetails,
-    records: &mut Vec<ExposureRecord>,
-    fd_routes: &mut Vec<FrontDoorRouteRecord>,
-    origin_index: &mut FrontDoorOriginIndex,
+    found: &mut FrontDoorDiscovery,
 ) {
     // ARG normally always returns the SKU; fall back to a generic label so the output is never blank.
     let sku_name = if details.row.sku_name.is_empty() {
@@ -903,12 +970,12 @@ fn process_afd_profile(
     };
     let sku_prefix = format!("sku={sku_name}");
 
-    index_afd_origins(&details, origin_index);
+    index_origins(&details.origin_groups, &mut found.origin_index);
 
     let mut emitted_fqdns = EmittedFqdns::new();
 
-    // Custom domains (highest value FQDNs). They are reported regardless of validation state:
-    // the FQDN is a public name of the profile either way.
+    // Custom domains go first so they win over CNAME aliases of the same name. They are reported
+    // regardless of validation state: the FQDN is a public name of the profile either way.
     for cd in &details.custom_domains {
         if let Some(host) = cd.properties.host_name.as_deref().and_then(normalize_fqdn) {
             let validation = cd
@@ -922,7 +989,7 @@ fn process_afd_profile(
             );
             register_frontend_fqdn(
                 &mut emitted_fqdns,
-                origin_index,
+                &mut found.origin_index,
                 dns,
                 host,
                 "front_door_custom_domain",
@@ -932,16 +999,16 @@ fn process_afd_profile(
         }
     }
 
-    // Default Front Door endpoints (*.azurefd.net) — enabled only for Public Exposure
+    // Default endpoint names (*.azurefd.net); disabled endpoints are not publicly served.
     for ep in &details.endpoints {
-        if is_disabled(ep.properties.enabled_state.as_deref()) {
+        if is_disabled(ep.enabled_state.as_deref()) {
             continue;
         }
-        if let Some(host) = ep.properties.host_name.as_deref().and_then(normalize_fqdn) {
+        if let Some(host) = ep.host_name.as_deref().and_then(normalize_fqdn) {
             let detail = format!("{sku_prefix}, endpoint={}", ep.name);
             register_frontend_fqdn(
                 &mut emitted_fqdns,
-                origin_index,
+                &mut found.origin_index,
                 dns,
                 host,
                 "front_door_endpoint",
@@ -954,15 +1021,21 @@ fn process_afd_profile(
     let sub_name = ctx.subscription_name(&details.row.subscription_id);
     let resource_kind = format_resource_kind(&details.row.resource_type, Some(sku_name));
     push_exposure_records(
-        records,
+        &mut found.records,
         emitted_fqdns,
         &details.row,
         sub_name.as_deref(),
         &resource_kind,
     );
 
-    // Build supplementary FQDN -> Route / RuleSet -> Origin mappings (including Disabled items & orphan FQDNs).
-    build_afd_route_records(&details, sku_name, sub_name.as_deref(), dns, fd_routes);
+    // The route mapping also covers disabled items and unrouted FQDNs.
+    build_afd_route_records(
+        &details,
+        sku_name,
+        sub_name.as_deref(),
+        dns,
+        &mut found.fd_routes,
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -970,6 +1043,7 @@ fn process_afd_profile(
 // ---------------------------------------------------------------------------------------------
 
 /// Classic profiles already migrated to Standard/Premium (or being deleted) are never reported.
+/// [`FRONT_DOOR_KQL`] already filters them out; this guards against that filter drifting.
 fn is_classic_front_door_migrated_or_deleting(props: &Value) -> bool {
     if json_str(props, "resourceState")
         .is_some_and(|s| s.eq_ignore_ascii_case("Migrated") || s.eq_ignore_ascii_case("Deleting"))
@@ -989,93 +1063,11 @@ fn is_classic_front_door_disabled(props: &Value) -> bool {
 /// ARG may omit the `rulesEngines` collection; a REST fetch is needed only when a routing rule
 /// references a rules engine and none was projected.
 fn classic_needs_rules_engines_fetch(props: &Value) -> bool {
-    if is_classic_front_door_migrated_or_deleting(props) {
-        return false;
-    }
-    if props
-        .get("rulesEngines")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return false;
-    }
-    props
-        .get("routingRules")
-        .and_then(Value::as_array)
-        .is_some_and(|rules| {
-            rules.iter().any(|r| {
-                pointer_str(r, "/properties/rulesEngine/id").is_some_and(|id| !id.trim().is_empty())
-            })
+    !is_classic_front_door_migrated_or_deleting(props)
+        && json_items(props, "rulesEngines").is_empty()
+        && json_items(props, "routingRules").iter().any(|r| {
+            pointer_str(r, "/properties/rulesEngine/id").is_some_and(|id| !id.trim().is_empty())
         })
-}
-
-/// Adds the enabled backends of an active Classic profile to the App Gateway exclusion index.
-fn index_classic_origins(props: &Value, origin_index: &mut FrontDoorOriginIndex) {
-    let Some(pools) = props.get("backendPools").and_then(Value::as_array) else {
-        return;
-    };
-    for pool in pools {
-        let Some(backends) = pool
-            .get("properties")
-            .and_then(|p| p.get("backends"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for backend in backends {
-            // Backends normally nest their settings under `properties`; tolerate the flat shape.
-            let backend_props = backend.get("properties").unwrap_or(backend);
-            if is_disabled(json_str(backend_props, "enabledState")) {
-                continue;
-            }
-            if let Some(addr) = json_str(backend_props, "address") {
-                origin_index.insert_origin_host(addr);
-            }
-            if let Some(hdr) = json_str(backend_props, "backendHostHeader") {
-                origin_index.insert_origin_host(hdr);
-            }
-            if let Some(pl_id) = json_str(backend_props, "privateLinkResourceId") {
-                origin_index.insert_private_link_target(pl_id);
-            }
-        }
-    }
-}
-
-/// Collects the public FQDNs of an active Classic profile (every frontend endpoint, plus Azure
-/// DNS `CNAME` aliases) and registers them in `origin_index`.
-fn collect_classic_fqdns(
-    props: &Value,
-    dns: &DnsIndex,
-    origin_index: &mut FrontDoorOriginIndex,
-) -> EmittedFqdns {
-    let mut emitted = EmittedFqdns::new();
-    let Some(frontends) = props.get("frontendEndpoints").and_then(Value::as_array) else {
-        return emitted;
-    };
-    for fe in frontends {
-        let fe_name = json_str(fe, "name").unwrap_or("frontend");
-        let host = fe
-            .get("properties")
-            .and_then(|p| json_str(p, "hostName"))
-            .and_then(normalize_fqdn);
-        if let Some(fqdn) = host {
-            let source = if fqdn.ends_with(".azurefd.net") {
-                "front_door_classic_endpoint"
-            } else {
-                "front_door_classic_custom_domain"
-            };
-            register_frontend_fqdn(
-                &mut emitted,
-                origin_index,
-                dns,
-                fqdn,
-                source,
-                format!("classic, frontend={fe_name}"),
-                "classic",
-            );
-        }
-    }
-    emitted
 }
 
 /// Produces the exposure records, origin-index entries and route rows of one Classic profile.
@@ -1083,42 +1075,71 @@ fn process_classic_front_door(
     ctx: &EnumerationContext,
     dns: &DnsIndex,
     row: FrontDoorRow,
-    records: &mut Vec<ExposureRecord>,
-    fd_routes: &mut Vec<FrontDoorRouteRecord>,
-    origin_index: &mut FrontDoorOriginIndex,
+    found: &mut FrontDoorDiscovery,
 ) {
-    // Strictly ignore Classic Front Doors that have already been migrated to Standard/Premium (or are deleting).
     if is_classic_front_door_migrated_or_deleting(&row.properties) {
         return;
     }
 
-    let profile_disabled = is_classic_front_door_disabled(&row.properties);
+    let enabled = !is_classic_front_door_disabled(&row.properties);
     let sub_name = ctx.subscription_name(&row.subscription_id);
+    let builder = ClassicRouteBuilder::new(&row, enabled, sub_name.as_deref());
 
-    // Populate Public Exposure and AppGW exclusion index ONLY for active (non-disabled) Classic Front Doors.
-    if !profile_disabled {
-        index_classic_origins(&row.properties, origin_index);
-        let emitted = collect_classic_fqdns(&row.properties, dns, origin_index);
+    // A disabled profile serves nothing: no exposure and no App Gateway exclusion, only route rows.
+    if enabled {
+        index_origins(&builder.pools, &mut found.origin_index);
+
+        let mut emitted = EmittedFqdns::new();
+        for frontend in &builder.frontends {
+            let source = if frontend.fqdn.ends_with(".azurefd.net") {
+                "front_door_classic_endpoint"
+            } else {
+                "front_door_classic_custom_domain"
+            };
+            register_frontend_fqdn(
+                &mut emitted,
+                &mut found.origin_index,
+                dns,
+                frontend.fqdn.clone(),
+                source,
+                format!("classic, frontend={}", frontend.name),
+                "classic",
+            );
+        }
         let resource_kind = format_resource_kind(&row.resource_type, Some("Classic"));
-        push_exposure_records(records, emitted, &row, sub_name.as_deref(), &resource_kind);
+        push_exposure_records(
+            &mut found.records,
+            emitted,
+            &row,
+            sub_name.as_deref(),
+            &resource_kind,
+        );
     }
 
-    build_classic_route_records(&row, !profile_disabled, sub_name.as_deref(), dns, fd_routes);
+    let first_row = found.fd_routes.len();
+    builder.build_route_records(dns, &mut found.fd_routes);
+    if row.rules_engines_unlisted {
+        flag_rows(
+            &mut found.fd_routes[first_row..],
+            "rules engines not listed",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Route row plumbing shared by Standard/Premium and Classic
 // ---------------------------------------------------------------------------------------------
 
-/// Identity columns that are identical for every row of one profile.
-///
-/// Row factories on this type replace what used to be a dozen hand-written
-/// `FrontDoorRouteRecord { .. }` literals: every factory fills the profile identity, and callers
-/// only provide what differs.
+/// Identity columns that are identical for every row of one profile; its methods are the row
+/// factories, so callers only provide what differs.
 struct ProfileRows<'a> {
+    /// Owning subscription ID.
     subscription_id: &'a str,
+    /// Owning subscription display name, when known.
     subscription_name: Option<&'a str>,
+    /// Owning resource group.
     resource_group: &'a str,
+    /// Profile name.
     front_door_name: &'a str,
     /// SKU label (`Premium_AzureFrontDoor`, `Standard_AzureFrontDoor`, or `Classic`).
     sku: &'a str,
@@ -1126,11 +1147,11 @@ struct ProfileRows<'a> {
 
 /// One frontend FQDN as served by one route, with the state of every layer that can disable it.
 ///
-/// Built once per `(route, FQDN)` pair and shared (it is `Copy`) by all rows that pair produces.
-#[derive(Clone, Copy)]
+/// Built once per `(route, FQDN)` pair and shared by all rows that pair produces.
 struct RouteTarget<'a> {
     /// Endpoint name (`afdEndpoint` on Standard/Premium, `frontendEndpoint` on Classic).
     endpoint_name: &'a str,
+    /// Normalized frontend hostname.
     fqdn: &'a str,
     /// `Custom Domain` or `Default (*.azurefd.net)`.
     fqdn_type: &'a str,
@@ -1138,6 +1159,7 @@ struct RouteTarget<'a> {
     patterns: &'a str,
     /// Portal-style accepted-protocols column of the route.
     accepted_protocols: &'a str,
+    /// Route (Classic: routing rule) name.
     route_name: &'a str,
     /// Configured origin path (`None` when unset or `/`).
     origin_path: Option<&'a str>,
@@ -1147,27 +1169,26 @@ struct RouteTarget<'a> {
     parent_enabled: bool,
     /// `Endpoint` or `Profile`: names the disabled parent layer in the composite state.
     parent_label: &'static str,
+    /// `false` when the route itself is disabled.
     route_enabled: bool,
 }
 
 impl RouteTarget<'_> {
-    /// Composite `State` for a row of this target, given the rule and origin flags.
+    /// Collapses every enable/validation flag along the path into the single `State` column; the
+    /// outermost failing layer wins (profile/endpoint > domain validation > route > rule > origin).
     fn state(&self, rule_enabled: bool, origin_enabled: bool) -> String {
-        compute_composite_state(
-            self.domain_disabled,
-            self.parent_enabled,
-            self.parent_label,
-            self.route_enabled,
-            rule_enabled,
-            origin_enabled,
-        )
-    }
-
-    /// Same target without an origin path (rows that never reach an origin do not show one).
-    fn without_origin_path(self) -> Self {
-        Self {
-            origin_path: None,
-            ..self
+        if !self.parent_enabled {
+            format!("Disabled ({})", self.parent_label)
+        } else if let Some(domain_state) = self.domain_disabled {
+            domain_state.to_owned()
+        } else if !self.route_enabled {
+            "Disabled (Route)".to_owned()
+        } else if !rule_enabled {
+            "Disabled (Rule)".to_owned()
+        } else if !origin_enabled {
+            "Disabled (Origin)".to_owned()
+        } else {
+            "Active".to_owned()
         }
     }
 }
@@ -1225,47 +1246,59 @@ impl ProfileRows<'_> {
         state: String,
     ) -> FrontDoorRouteRecord {
         FrontDoorRouteRecord {
-            subscription_id: self.subscription_id.to_owned(),
-            subscription_name: self.subscription_name.map(str::to_owned),
-            resource_group: self.resource_group.to_owned(),
-            front_door_name: self.front_door_name.to_owned(),
-            sku: self.sku.to_owned(),
-            endpoint_name: Some(target.endpoint_name.to_owned()),
-            fqdn: target.fqdn.to_owned(),
-            fqdn_type: target.fqdn_type.to_owned(),
             patterns: target.patterns.to_owned(),
             accepted_protocols: target.accepted_protocols.to_owned(),
             route: target.route_name.to_owned(),
-            origin_routing: origin_routing.to_owned(),
             rule_condition: rule_condition.map(str::to_owned),
             origin_group,
             origin_path: target.origin_path.map(str::to_owned),
-            origin_fqdn: None,
-            origin_host_header: None,
-            origin_ip: None,
-            origin_resolution_status: status.into(),
-            resolved_at_utc: None,
-            state,
-            raw_origin_target: None,
-            private_link_note: None,
-            appgw: AppGwChain::default(),
+            ..self.unrouted(
+                Some(target.endpoint_name),
+                target.fqdn,
+                target.fqdn_type,
+                origin_routing,
+                status,
+                state,
+            )
+        }
+    }
+
+    /// Row for a served FQDN that reaches no origin group (redirect or unassigned), hence
+    /// without an origin path.
+    fn without_origin(
+        &self,
+        target: &RouteTarget<'_>,
+        origin_routing: &str,
+        rule_condition: Option<&str>,
+        status: String,
+    ) -> FrontDoorRouteRecord {
+        FrontDoorRouteRecord {
+            origin_path: None,
+            ..self.routed(
+                target,
+                origin_routing,
+                rule_condition,
+                None,
+                status,
+                target.state(true, true),
+            )
         }
     }
 
     /// Emits `DNS CNAME Alias` rows for Azure Public DNS aliases that point at one of `hosts`
-    /// (the profile's own FQDNs) but are not themselves onboarded on the profile (`known_fqdns`).
-    /// Each alias is reported once even when several of the profile's hosts lead to it.
+    /// (the profile's own FQDNs) but are not themselves onboarded on the profile.
+    /// Each alias is reported once, under the first of `hosts` that leads to it.
     fn emit_unonboarded_cname_rows(
         &self,
-        hosts: &[String],
-        known_fqdns: &HashSet<String>,
+        hosts: &[&str],
         dns: &DnsIndex,
         out: &mut Vec<FrontDoorRouteRecord>,
     ) {
-        let mut seen = HashSet::new();
+        // Seeded with the onboarded names, so those are skipped just like repeats.
+        let mut seen: HashSet<String> = hosts.iter().map(|&h| h.to_owned()).collect();
         for target_host in hosts {
             for alias in dns.cname_aliases_for(target_host) {
-                if known_fqdns.contains(&alias) || !seen.insert(alias.clone()) {
+                if !seen.insert(alias.clone()) {
                     continue;
                 }
                 out.push(self.unrouted(
@@ -1293,6 +1326,18 @@ struct OriginSelection<'a> {
     group_id_norm: &'a str,
 }
 
+impl<'a> OriginSelection<'a> {
+    /// The group configured on the route itself.
+    fn default_route(group_id_norm: &'a str) -> Self {
+        Self {
+            origin_routing: "Default (Route)",
+            rule_condition: None,
+            rule_enabled: true,
+            group_id_norm,
+        }
+    }
+}
+
 /// Wording differences between Standard/Premium and Classic in the `No Origin (...)` statuses.
 struct OriginLabels {
     /// The referenced group/pool is not part of the profile.
@@ -1303,61 +1348,70 @@ struct OriginLabels {
     blank: &'static str,
 }
 
-const AFD_ORIGIN_LABELS: OriginLabels = OriginLabels {
-    missing: "No Origin (Missing Origin Group)",
-    empty: "No Origin (Empty Origin Group)",
-    blank: "No Origin (Blank Origin Hostname)",
-};
-
-const CLASSIC_ORIGIN_LABELS: OriginLabels = OriginLabels {
-    missing: "No Origin (Missing Backend Pool)",
-    empty: "No Origin (Empty Backend Pool)",
-    blank: "No Origin (Blank Backend Address)",
-};
-
-/// Lookup of origin groups / backend pools by normalized ID: `id -> (name, origins)`.
-struct OriginCatalog<'a, O> {
-    groups: &'a HashMap<String, (String, Vec<O>)>,
-    labels: &'static OriginLabels,
-}
-
 /// Flavor-independent view of one origin (Standard/Premium) or backend (Classic).
 struct OriginView<'a> {
     /// Configured hostname/address, trimmed (`None` when blank).
     host: Option<&'a str>,
     /// `originHostHeader` / `backendHostHeader`, trimmed (`None` when blank).
     host_header: Option<&'a str>,
+    /// Port used for HTTP to the origin.
     http_port: Option<u16>,
+    /// Port used for HTTPS to the origin.
     https_port: Option<u16>,
+    /// `false` when the origin is disabled.
     enabled: bool,
-    /// Pre-formatted `Private Link (...)` note.
+    /// ARM ID of the Private Link target, trimmed (`None` when the origin is reached publicly).
+    private_link_id: Option<&'a str>,
+    /// Pre-formatted `Private Link (...)` note, present with `private_link_id`.
     private_link_note: Option<String>,
 }
 
-/// Implemented by the origin types of both profile flavors so one routine can emit their rows.
+/// Implemented by the origin types of both profile flavors so indexing and row building are shared.
 trait OriginSource {
+    /// `No Origin (...)` wording of this flavor.
+    const LABELS: OriginLabels;
+
+    /// The flavor-independent view of this origin.
     fn view(&self) -> OriginView<'_>;
 }
 
 impl OriginSource for AfdOrigin {
+    const LABELS: OriginLabels = OriginLabels {
+        missing: "No Origin (Missing Origin Group)",
+        empty: "No Origin (Empty Origin Group)",
+        blank: "No Origin (Blank Origin Hostname)",
+    };
+
     fn view(&self) -> OriginView<'_> {
         let props = &self.properties;
+        let private_link = props.shared_private_link_resource.as_ref();
+        let private_link_id = non_empty_trimmed(
+            private_link
+                .and_then(|spl| spl.private_link.as_ref())
+                .and_then(|pl| pl.id.as_deref()),
+        );
         OriginView {
             host: non_empty_trimmed(props.host_name.as_deref()),
             host_header: non_empty_trimmed(props.origin_host_header.as_deref()),
             http_port: props.http_port,
             https_port: props.https_port,
             enabled: !is_disabled(props.enabled_state.as_deref()),
-            private_link_note: format_afd_private_link_note(
-                props.shared_private_link_resource.as_ref(),
-            ),
+            private_link_id,
+            private_link_note: private_link
+                .filter(|_| private_link_id.is_some())
+                .map(|spl| {
+                    format_private_link_note(
+                        non_empty_trimmed(spl.status.as_deref()),
+                        non_empty_trimmed(spl.private_link_location.as_deref()),
+                    )
+                }),
         }
     }
 }
 
-/// Emits one row per origin of the group selected by `selection` (or a single
-/// `No Origin (Missing/Empty ...)` row), resolving the per-origin `State` from the
-/// endpoint/route/rule/origin/domain flags.
+/// Emits one row per origin of the group selected by `selection` (or a single `No Origin (...)`
+/// row when the group is missing, empty or, per `unlisted`, its origins could not be listed),
+/// resolving the per-origin `State` from the endpoint/route/rule/origin/domain flags.
 ///
 /// A new row starts as `Pending DNS` (or a `Blank` status when no hostname is configured); the
 /// DNS resolution stage later replaces the status and fills the IP columns.
@@ -1365,36 +1419,34 @@ fn emit_origin_rows<O: OriginSource>(
     base: &ProfileRows<'_>,
     target: &RouteTarget<'_>,
     selection: &OriginSelection<'_>,
-    catalog: &OriginCatalog<'_, O>,
+    groups: &OriginGroups<O>,
+    unlisted: &HashSet<String>,
     out: &mut Vec<FrontDoorRouteRecord>,
 ) {
-    let labels = catalog.labels;
-    let Some((group_name, origins)) = catalog.groups.get(selection.group_id_norm) else {
+    let (group_name, origins, mut no_origin_status) = match groups.get(selection.group_id_norm) {
+        Some((name, origins)) => (Some(name.clone()), origins.as_slice(), O::LABELS.empty),
         // Dangling reference: only the last segment of the ID is available as a name.
-        out.push(
-            base.routed(
-                target,
-                selection.origin_routing,
-                selection.rule_condition,
-                selection
-                    .group_id_norm
-                    .rsplit('/')
-                    .next()
-                    .map(str::to_owned),
-                labels.missing,
-                target.state(selection.rule_enabled, true),
-            ),
-        );
-        return;
+        None => (
+            selection
+                .group_id_norm
+                .rsplit('/')
+                .next()
+                .map(str::to_owned),
+            &[][..],
+            O::LABELS.missing,
+        ),
     };
+    if unlisted.contains(selection.group_id_norm) {
+        no_origin_status = STATUS_ORIGINS_UNLISTED;
+    }
 
     if origins.is_empty() {
         out.push(base.routed(
             target,
             selection.origin_routing,
             selection.rule_condition,
-            Some(group_name.clone()),
-            labels.empty,
+            group_name,
+            no_origin_status,
             target.state(selection.rule_enabled, true),
         ));
         return;
@@ -1406,7 +1458,7 @@ fn emit_origin_rows<O: OriginSource>(
         let status = if view.host.is_some() {
             "Pending DNS"
         } else {
-            labels.blank
+            O::LABELS.blank
         };
         out.push(FrontDoorRouteRecord {
             origin_host_header: view.host_header.map(str::to_owned),
@@ -1421,7 +1473,7 @@ fn emit_origin_rows<O: OriginSource>(
                 target,
                 selection.origin_routing,
                 selection.rule_condition,
-                Some(group_name.clone()),
+                group_name.clone(),
                 status,
                 target.state(selection.rule_enabled, view.enabled),
             )
@@ -1429,50 +1481,68 @@ fn emit_origin_rows<O: OriginSource>(
     }
 }
 
+/// Emits the origin rows of every Rule Set / rules engine override of one `(route, FQDN)` pair.
+fn emit_override_rows<O: OriginSource>(
+    base: &ProfileRows<'_>,
+    target: &RouteTarget<'_>,
+    overrides: &[GroupedRuleOverride<'_>],
+    groups: &OriginGroups<O>,
+    unlisted: &HashSet<String>,
+    out: &mut Vec<FrontDoorRouteRecord>,
+) {
+    for grp in overrides {
+        let origin_routing = grp.origin_routing_label();
+        let rule_condition = grp.combined_condition();
+        let selection = OriginSelection {
+            origin_routing: &origin_routing,
+            rule_condition: rule_condition.as_deref(),
+            rule_enabled: grp.rule_enabled,
+            group_id_norm: grp.og_id_norm,
+        };
+        emit_origin_rows(base, target, &selection, groups, unlisted, out);
+    }
+}
+
 /// Rules of one Rule Set that redirect traffic to the same origin group, collapsed into a single
-/// set of output rows (`rule_names` / `rule_conditions` keep the individual rules).
+/// set of output rows.
 ///
 /// Everything is borrowed from the compiled rule sets / rules engines of the profile.
 #[derive(Debug)]
 struct GroupedRuleOverride<'a> {
+    /// Rule Set (Classic: rules engine) name.
     rs_name: &'a str,
     /// Normalized ID of the overriding origin group / backend pool.
     og_id_norm: &'a str,
+    /// `false` when the contributing rules are disabled.
     rule_enabled: bool,
-    /// Distinct rule names, in evaluation order.
-    rule_names: Vec<&'a str>,
-    /// `(rule name, condition text)` for every contributing rule (kept even when the text is empty).
-    rule_conditions: Vec<(&'a str, Option<&'a str>)>,
+    /// `(rule name, condition text)` of every contributing override action, in evaluation order.
+    rules: Vec<(&'a str, Option<&'a str>)>,
 }
 
 impl GroupedRuleOverride<'_> {
     /// `Changed by RuleSet '<rs>' (rule: <name>)`, or `(rules: <n1>, <n2>)` when several rules agree.
     fn origin_routing_label(&self) -> String {
-        let prefix = if self.rule_names.len() == 1 {
-            "rule"
-        } else {
-            "rules"
-        };
+        let mut names: Vec<&str> = self.rules.iter().map(|&(name, _)| name).collect();
+        // A rule with several override actions for this group appears once per action, in a row.
+        names.dedup();
+        let prefix = if names.len() == 1 { "rule" } else { "rules" };
         format!(
             "Changed by RuleSet '{}' ({prefix}: {})",
             self.rs_name,
-            self.rule_names.join(", ")
+            names.join(", ")
         )
     }
 
-    /// Single rule: its condition as-is. Several rules: `[rule] condition | [rule] condition`
+    /// Single entry: its condition as-is. Several: `[rule] condition | [rule] condition`
     /// (rules without a condition text are left out).
     fn combined_condition(&self) -> Option<String> {
-        if self.rule_conditions.len() <= 1 {
-            return self
-                .rule_conditions
-                .first()
-                .and_then(|(_, c)| c.map(str::to_owned));
+        if let [(_, condition)] = self.rules[..] {
+            return condition.map(str::to_owned);
         }
         let parts: Vec<String> = self
-            .rule_conditions
+            .rules
             .iter()
-            .filter_map(|(rname, c_opt)| c_opt.map(|c| format!("[{rname}] {c}")))
+            .filter_map(|&(name, condition)| condition.map(|c| format!("[{name}] {c}")))
             .collect();
         (!parts.is_empty()).then(|| parts.join(" | "))
     }
@@ -1488,23 +1558,19 @@ fn push_grouped_rule_override<'a>(
     rule_name: &'a str,
     condition: Option<&'a str>,
 ) {
-    if let Some(existing) = groups.iter_mut().find(|g| {
+    let rule = (rule_name, condition);
+    match groups.iter_mut().find(|g| {
         g.rs_name.eq_ignore_ascii_case(rs_name)
             && g.og_id_norm == og_id_norm
             && g.rule_enabled == rule_enabled
     }) {
-        if !existing.rule_names.contains(&rule_name) {
-            existing.rule_names.push(rule_name);
-        }
-        existing.rule_conditions.push((rule_name, condition));
-    } else {
-        groups.push(GroupedRuleOverride {
+        Some(existing) => existing.rules.push(rule),
+        None => groups.push(GroupedRuleOverride {
             rs_name,
             og_id_norm,
             rule_enabled,
-            rule_names: vec![rule_name],
-            rule_conditions: vec![(rule_name, condition)],
-        });
+            rules: vec![rule],
+        }),
     }
 }
 
@@ -1515,17 +1581,15 @@ fn format_route_protocols<S: Borrow<str>>(protocols: &[S], https_redirect: Optio
             .iter()
             .any(|p| p.borrow().eq_ignore_ascii_case(name))
     };
-    let has_http = has_protocol("Http");
-    let has_https = has_protocol("Https");
-    let redir_https = https_redirect.is_some_and(|s| s.eq_ignore_ascii_case("Enabled"));
+    let redirects = https_redirect.is_some_and(|s| s.eq_ignore_ascii_case("Enabled"));
 
-    match (has_http, has_https) {
-        (true, true) if redir_https => "HTTP, HTTPS (HTTPS Redirect)".to_owned(),
-        (true, true) => "HTTP, HTTPS".to_owned(),
-        (false, true) => "HTTPS".to_owned(),
-        (true, false) => "HTTP".to_owned(),
-        (false, false) => "HTTP, HTTPS".to_owned(),
+    match (has_protocol("Http"), has_protocol("Https")) {
+        (true, true) if redirects => "HTTP, HTTPS (HTTPS Redirect)",
+        (false, true) => "HTTPS",
+        (true, false) => "HTTP",
+        _ => "HTTP, HTTPS",
     }
+    .to_owned()
 }
 
 /// Portal-style "Patterns to match"; an empty list means every path.
@@ -1538,50 +1602,18 @@ fn format_route_patterns<S: Borrow<str>>(patterns: &[S]) -> String {
 }
 
 /// Origin path as shown in the output: blank and `/` (the default) are reported as unset.
-fn normalize_origin_path(origin_path: Option<&str>) -> Option<String> {
-    non_empty_trimmed(origin_path)
-        .filter(|p| *p != "/")
-        .map(str::to_owned)
+fn normalize_origin_path(origin_path: Option<&str>) -> Option<&str> {
+    non_empty_trimmed(origin_path).filter(|p| *p != "/")
 }
 
-/// Collapses every enable/validation flag along the path into the single `State` column; the
-/// outermost failing layer wins (profile/endpoint > domain validation > route > rule > origin).
-fn compute_composite_state(
-    domain_disabled: Option<&str>,
-    parent_enabled: bool,
-    parent_label: &str,
-    route_enabled: bool,
-    rule_enabled: bool,
-    origin_enabled: bool,
-) -> String {
-    if !parent_enabled {
-        format!("Disabled ({parent_label})")
-    } else if let Some(dom_msg) = domain_disabled {
-        dom_msg.to_owned()
-    } else if !route_enabled {
-        "Disabled (Route)".to_owned()
-    } else if !rule_enabled {
-        "Disabled (Rule)".to_owned()
-    } else if !origin_enabled {
-        "Disabled (Origin)".to_owned()
+/// `Private Link (<status>, <location>)` note, leaving out whichever part is unknown.
+fn format_private_link_note(status: Option<&str>, location: Option<&str>) -> String {
+    let parts: Vec<&str> = [status, location].into_iter().flatten().collect();
+    if parts.is_empty() {
+        "Private Link".to_owned()
     } else {
-        "Active".to_owned()
+        format!("Private Link ({})", parts.join(", "))
     }
-}
-
-/// `Private Link (<status>, <location>)` note for an origin that uses a shared Private Link
-/// resource; `None` when the origin has no (or an empty) Private Link target.
-fn format_afd_private_link_note(spl: Option<&SharedPrivateLinkResource>) -> Option<String> {
-    let spl = spl?;
-    non_empty_trimmed(spl.private_link.as_ref()?.id.as_deref())?;
-    let status = non_empty_trimmed(spl.status.as_deref());
-    let loc = non_empty_trimmed(spl.private_link_location.as_deref());
-    Some(match (status, loc) {
-        (Some(st), Some(l)) => format!("Private Link ({st}, {l})"),
-        (Some(st), None) => format!("Private Link ({st})"),
-        (None, Some(l)) => format!("Private Link ({l})"),
-        (None, None) => "Private Link".to_owned(),
-    })
 }
 
 /// Human-readable target of a `UrlRedirect` action, e.g. `https://host/path`, `/path`, or `HTTPS`
@@ -1590,24 +1622,20 @@ fn format_afd_redirect_target(params: &Value) -> String {
     let proto = json_str(params, "destinationProtocol").unwrap_or("");
     let host = json_str(params, "customHostname").map_or("", str::trim);
     let path = json_str(params, "customPath").map_or("", str::trim);
+    let (scheme, protocol_only) = if proto.eq_ignore_ascii_case("Https") {
+        ("https://", "HTTPS")
+    } else if proto.eq_ignore_ascii_case("Http") {
+        ("http://", "HTTP")
+    } else {
+        ("", "Redirect")
+    };
 
     if !host.is_empty() {
-        let scheme = if proto.eq_ignore_ascii_case("Https") {
-            "https://"
-        } else if proto.eq_ignore_ascii_case("Http") {
-            "http://"
-        } else {
-            ""
-        };
         format!("{scheme}{host}{path}")
     } else if !path.is_empty() {
         path.to_owned()
-    } else if proto.eq_ignore_ascii_case("Https") {
-        "HTTPS".to_owned()
-    } else if proto.eq_ignore_ascii_case("Http") {
-        "HTTP".to_owned()
     } else {
-        "Redirect".to_owned()
+        protocol_only.to_owned()
     }
 }
 
@@ -1627,10 +1655,15 @@ fn format_afd_redirect_target(params: &Value) -> String {
 /// Operator of a rule condition (the subset that can be evaluated statically).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConditionOp {
+    /// Matches every request.
     Any,
+    /// The attribute equals one of the operands.
     Equal,
+    /// The attribute contains one of the operands.
     Contains,
+    /// The attribute starts with one of the operands.
     BeginsWith,
+    /// The attribute ends with one of the operands.
     EndsWith,
     /// Any operator that cannot be evaluated statically (`RegEx`, `GreaterThan`, `IPMatch`, ...).
     Other,
@@ -1668,84 +1701,77 @@ enum ConditionTarget {
     Other,
 }
 
-/// A rule condition with normalized operands (see the section comment above).
-#[derive(Debug)]
-struct CompiledCondition {
-    target: ConditionTarget,
-    op: ConditionOp,
-    negate: bool,
-}
+impl ConditionTarget {
+    /// [`Self::Host`] with operands normalized like an FQDN.
+    fn host(values: &[&str]) -> Self {
+        Self::Host(values.iter().map(|v| normalize_host_value(v)).collect())
+    }
 
-/// Request attribute kinds recognised when compiling a condition.
-#[derive(Clone, Copy)]
-enum ConditionKind {
-    Host,
-    Path,
-    Uri,
-    Other,
-}
-
-/// Compiles one condition from its already extracted JSON parts.
-fn compile_condition(
-    kind: ConditionKind,
-    op: &str,
-    negate: bool,
-    values: &[&str],
-) -> CompiledCondition {
-    let target = match kind {
-        ConditionKind::Host => {
-            ConditionTarget::Host(values.iter().map(|v| normalize_host_value(v)).collect())
-        }
-        ConditionKind::Path => ConditionTarget::Path(
+    /// [`Self::Path`] with operands normalized like route patterns.
+    fn path(values: &[&str]) -> Self {
+        Self::Path(
             values
                 .iter()
                 .map(|v| ensure_leading_slash_lower(v))
                 .collect(),
-        ),
-        ConditionKind::Uri => {
-            let parsed: Option<Vec<(String, Option<String>)>> = values
-                .iter()
-                .map(|v| {
-                    parse_http_url_host_and_path(v)
-                        .map(|(host, path)| (host, path.map(|p| ensure_leading_slash_lower(&p))))
-                })
-                .collect();
-            ConditionTarget::Uri(parsed.filter(|p| !p.is_empty()))
-        }
-        ConditionKind::Other => ConditionTarget::Other,
-    };
-    CompiledCondition {
-        target,
-        op: ConditionOp::parse(op),
-        negate,
+        )
     }
+
+    /// [`Self::Uri`] with operands split into host and path.
+    fn uri(values: &[&str]) -> Self {
+        let parsed: Option<Vec<_>> = values
+            .iter()
+            .copied()
+            .map(parse_http_url_host_and_path)
+            .collect();
+        Self::Uri(parsed.filter(|p| !p.is_empty()))
+    }
+}
+
+/// A rule condition with normalized operands (see the section comment above).
+#[derive(Debug)]
+struct CompiledCondition {
+    /// Inspected attribute and operands.
+    target: ConditionTarget,
+    /// Comparison applied to the attribute.
+    op: ConditionOp,
+    /// Whether the result of the comparison is inverted.
+    negate: bool,
+}
+
+/// The `negateCondition` flag of a condition.
+fn is_negated(params: &Value) -> bool {
+    params
+        .get("negateCondition")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Whether a header condition's `selector` picks the `Host` header.
+fn selects_host_header(params: &Value) -> bool {
+    json_str(params, "selector").is_some_and(|s| s.trim().eq_ignore_ascii_case("Host"))
 }
 
 /// Compiles a Standard/Premium rule condition (`name` selects the attribute, `parameters` the operands).
 fn compile_afd_condition(cond: &AfdRuleCondition) -> CompiledCondition {
     let params = &cond.parameters;
-    let selector = json_str(params, "selector").map(str::trim);
-    let kind = if cond.name.eq_ignore_ascii_case("HostName")
-        || (cond.name.eq_ignore_ascii_case("RequestHeader")
-            && selector.is_some_and(|s| s.eq_ignore_ascii_case("Host")))
+    let values = string_values(params.get("matchValues"));
+    let target = if cond.name.eq_ignore_ascii_case("HostName")
+        || (cond.name.eq_ignore_ascii_case("RequestHeader") && selects_host_header(params))
     {
-        ConditionKind::Host
+        ConditionTarget::host(&values)
     } else if cond.name.eq_ignore_ascii_case("UrlPath") {
-        ConditionKind::Path
+        ConditionTarget::path(&values)
     } else if cond.name.eq_ignore_ascii_case("RequestUri") {
-        ConditionKind::Uri
+        ConditionTarget::uri(&values)
     } else {
-        ConditionKind::Other
+        ConditionTarget::Other
     };
-    compile_condition(
-        kind,
-        json_str(params, "operator").unwrap_or(""),
-        params
-            .get("negateCondition")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        &string_values(params.get("matchValues")),
-    )
+    CompiledCondition {
+        target,
+        op: ConditionOp::parse(json_str(params, "operator").unwrap_or("")),
+        negate: is_negated(params),
+    }
 }
 
 /// Compiles a Classic rules-engine `matchConditions` entry.
@@ -1754,24 +1780,19 @@ fn compile_afd_condition(cond: &AfdRuleCondition) -> CompiledCondition {
 /// path (`RequestPath`) for static pruning.
 fn compile_classic_condition(cond: &Value) -> CompiledCondition {
     let var = json_str(cond, "rulesEngineMatchVariable").unwrap_or("");
-    let selector = json_str(cond, "selector").map(str::trim);
-    let kind = if var.eq_ignore_ascii_case("RequestHeader")
-        && selector.is_some_and(|s| s.eq_ignore_ascii_case("Host"))
-    {
-        ConditionKind::Host
+    let values = string_values(cond.get("rulesEngineMatchValue"));
+    let target = if var.eq_ignore_ascii_case("RequestHeader") && selects_host_header(cond) {
+        ConditionTarget::host(&values)
     } else if var.eq_ignore_ascii_case("RequestPath") {
-        ConditionKind::Path
+        ConditionTarget::path(&values)
     } else {
-        ConditionKind::Other
+        ConditionTarget::Other
     };
-    compile_condition(
-        kind,
-        json_str(cond, "rulesEngineOperator").unwrap_or(""),
-        cond.get("negateCondition")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        &string_values(cond.get("rulesEngineMatchValue")),
-    )
+    CompiledCondition {
+        target,
+        op: ConditionOp::parse(json_str(cond, "rulesEngineOperator").unwrap_or("")),
+        negate: is_negated(cond),
+    }
 }
 
 /// Returns `false` when a rule's static `HostName` / `RequestHeader[Host]`, `UrlPath` /
@@ -1793,41 +1814,30 @@ fn conditions_may_match(
 
 /// Single-condition variant of [`conditions_may_match`].
 fn condition_may_match(cond: &CompiledCondition, fqdn: &str, route_patterns: &[String]) -> bool {
+    let begins_with = cond.op == ConditionOp::BeginsWith;
+    // Beyond Host, only a positive BeginsWith/Equal can be proven impossible.
+    let prunable = !cond.negate && (begins_with || cond.op == ConditionOp::Equal);
     match &cond.target {
         ConditionTarget::Host(values) => {
             eval_host_condition(fqdn, cond.op, cond.negate, values) != Some(false)
         }
-        // Only a positive BeginsWith/Equal over at least one value can be proven impossible.
-        ConditionTarget::Path(values) if !cond.negate && !values.is_empty() => match cond.op {
-            ConditionOp::BeginsWith => values
-                .iter()
-                .any(|v| path_prefix_compatible_with_route(v, route_patterns)),
-            ConditionOp::Equal => values
-                .iter()
-                .any(|v| exact_path_compatible_with_route(v, route_patterns)),
-            _ => true,
-        },
-        ConditionTarget::Uri(Some(urls))
-            if !cond.negate && matches!(cond.op, ConditionOp::BeginsWith | ConditionOp::Equal) =>
-        {
-            let begins_with = cond.op == ConditionOp::BeginsWith;
+        ConditionTarget::Path(values) if prunable && !values.is_empty() => values
+            .iter()
+            .any(|v| path_compatible_with_route(v, begins_with, route_patterns)),
+        ConditionTarget::Uri(Some(urls)) if prunable => {
+            let suffix = wildcard_suffix(fqdn);
+            let host_matches = |host: &str| match suffix {
+                Some(suffix) => is_under_wildcard(host, suffix),
+                None => host == fqdn,
+            };
             urls.iter().any(|(url_host, url_path)| match url_path {
                 Some(url_path) => {
-                    url_host == fqdn
-                        && if begins_with {
-                            path_prefix_compatible_with_route(url_path, route_patterns)
-                        } else {
-                            exact_path_compatible_with_route(url_path, route_patterns)
-                        }
+                    host_matches(url_host)
+                        && path_compatible_with_route(url_path, begins_with, route_patterns)
                 }
                 // A URL without a path only constrains the host.
-                None => {
-                    if begins_with {
-                        fqdn.starts_with(url_host.as_str())
-                    } else {
-                        fqdn == url_host
-                    }
-                }
+                None if begins_with => suffix.is_some() || fqdn.starts_with(url_host.as_str()),
+                None => host_matches(url_host),
             })
         }
         _ => true,
@@ -1852,34 +1862,71 @@ fn conditions_cover_fqdn(conditions: &[CompiledCondition], fqdn: &str) -> bool {
     })
 }
 
+/// `authority` without its `:port` suffix, if it has one.
+fn strip_port(authority: &str) -> &str {
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
 /// Normalizes a Host-condition operand the way `fqdn` is normalized: no surrounding blanks,
 /// trailing dot or `:port`, lowercase.
 fn normalize_host_value(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('.');
-    let host_only = match trimmed.rsplit_once(':') {
-        Some((h, port)) if !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => trimmed,
-    };
-    host_only.to_ascii_lowercase()
+    strip_port(raw.trim().trim_end_matches('.')).to_ascii_lowercase()
 }
 
-/// Evaluates a Host-header condition against `fqdn`. Returns `None` for unsupported operators
-/// so the caller can conservatively keep the rule.
+/// Evaluates a Host-header condition against `fqdn`: `Some(true)` when it holds for every request
+/// to it, `Some(false)` when it can hold for none, and `None` when that depends on the request
+/// (some hosts of a wildcard FQDN) or the operator is unsupported, so the caller keeps the rule.
 fn eval_host_condition(
     fqdn: &str,
     op: ConditionOp,
     negate: bool,
     values: &[String],
 ) -> Option<bool> {
-    let raw = match op {
-        ConditionOp::Any => true,
-        ConditionOp::Equal => values.iter().any(|v| v == fqdn),
-        ConditionOp::Contains => values.iter().any(|v| fqdn.contains(v.as_str())),
-        ConditionOp::BeginsWith => values.iter().any(|v| fqdn.starts_with(v.as_str())),
-        ConditionOp::EndsWith => values.iter().any(|v| fqdn.ends_with(v.as_str())),
-        ConditionOp::Other => return None,
+    let raw = match (wildcard_suffix(fqdn), op) {
+        (_, ConditionOp::Any) => true,
+        (_, ConditionOp::Other) => return None,
+        (None, ConditionOp::Equal) => values.iter().any(|v| v == fqdn),
+        (None, ConditionOp::Contains) => values.iter().any(|v| fqdn.contains(v.as_str())),
+        (None, ConditionOp::BeginsWith) => values.iter().any(|v| fqdn.starts_with(v.as_str())),
+        (None, ConditionOp::EndsWith) => values.iter().any(|v| fqdn.ends_with(v.as_str())),
+        // A wildcard stands for every `<labels><suffix>` host.
+        (Some(suffix), ConditionOp::Equal) => {
+            if values.iter().any(|v| is_under_wildcard(v, suffix)) {
+                return None;
+            }
+            false
+        }
+        (Some(suffix), ConditionOp::EndsWith) => {
+            if values.iter().any(|v| suffix.ends_with(v.as_str())) {
+                true
+            } else if values.iter().any(|v| v.ends_with(suffix)) {
+                return None;
+            } else {
+                false
+            }
+        }
+        (Some(suffix), ConditionOp::Contains) => {
+            if !values.iter().any(|v| suffix.contains(v.as_str())) {
+                return None;
+            }
+            true
+        }
+        (Some(_), ConditionOp::BeginsWith) => return None,
     };
     Some(raw != negate)
+}
+
+/// `.contoso.com` for the wildcard FQDN `*.contoso.com`; `None` for any other name.
+fn wildcard_suffix(fqdn: &str) -> Option<&str> {
+    fqdn.strip_prefix('*').filter(|s| s.starts_with('.'))
+}
+
+/// Whether `host` is one of the names a wildcard with this `suffix` stands for.
+fn is_under_wildcard(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len() && host.ends_with(suffix)
 }
 
 /// Lowercases a path/pattern and makes sure it starts with `/` (blank becomes `/`).
@@ -1900,37 +1947,30 @@ fn normalize_route_patterns<S: Borrow<str>>(patterns: &[S]) -> Vec<String> {
         .collect()
 }
 
-/// `true` when a rule's path prefix can overlap at least one route pattern (patterns may end in `*`).
+/// `true` when a request path matched by a rule condition (`rule_path`, a prefix when
+/// `prefix_match`, otherwise exact) can also match at least one route pattern (patterns may end
+/// in `*`).
 ///
-/// `rule_prefix` and `route_patterns` are normalized by [`ensure_leading_slash_lower`], which
-/// guarantees a leading `/`, so the catch-all `/*` pattern always overlaps.
-fn path_prefix_compatible_with_route(rule_prefix: &str, route_patterns: &[String]) -> bool {
-    if route_patterns.is_empty() {
-        return true;
-    }
-    route_patterns.iter().any(|pat| {
-        if let Some(prefix) = pat.strip_suffix('*') {
-            prefix.starts_with(rule_prefix) || rule_prefix.starts_with(prefix)
-        } else {
-            pat.starts_with(rule_prefix)
-        }
-    })
-}
-
-/// `true` when an exact rule path can be served by at least one route pattern.
-///
-/// Inputs are normalized like in [`path_prefix_compatible_with_route`].
-fn exact_path_compatible_with_route(rule_exact: &str, route_patterns: &[String]) -> bool {
-    if route_patterns.is_empty() {
-        return true;
-    }
-    route_patterns.iter().any(|pat| {
-        if let Some(prefix) = pat.strip_suffix('*') {
-            rule_exact == prefix.trim_end_matches('/') || rule_exact.starts_with(prefix)
-        } else {
-            pat == rule_exact
-        }
-    })
+/// `rule_path` and `route_patterns` are lowercase with a leading `/`, so the catch-all `/*`
+/// pattern always overlaps.
+fn path_compatible_with_route(
+    rule_path: &str,
+    prefix_match: bool,
+    route_patterns: &[String],
+) -> bool {
+    route_patterns.is_empty()
+        || route_patterns
+            .iter()
+            .any(|pat| match (pat.strip_suffix('*'), prefix_match) {
+                (Some(prefix), true) => {
+                    prefix.starts_with(rule_path) || rule_path.starts_with(prefix)
+                }
+                (Some(prefix), false) => {
+                    rule_path == prefix.trim_end_matches('/') || rule_path.starts_with(prefix)
+                }
+                (None, true) => pat.starts_with(rule_path),
+                (None, false) => pat == rule_path,
+            })
 }
 
 /// Splits an `http(s)://host[:port][/path][?query]` URL into a lowercase host (no port/trailing
@@ -1947,69 +1987,67 @@ fn parse_http_url_host_and_path(raw: &str) -> Option<(String, Option<String>)> {
         Some(idx) => {
             let path_part = &rest[idx..];
             let path_no_query = path_part.split('?').next().unwrap_or(path_part);
-            (&rest[..idx], Some(path_no_query.to_ascii_lowercase()))
+            (
+                &rest[..idx],
+                Some(path_no_query.trim_end().to_ascii_lowercase()),
+            )
         }
         None => (rest, None),
     };
-    let host_only = match authority.rsplit_once(':') {
-        Some((h, port)) if !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-        _ => authority,
-    };
-    let host_norm = host_only.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host_norm = strip_port(authority)
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     (!host_norm.is_empty()).then_some((host_norm, path_opt))
 }
 
-/// Joins `lhs op 'v1|v2'` style parts used by the condition summaries.
-fn format_condition_part(lhs: &str, negate: bool, op: &str, values: &[&str]) -> String {
+/// One `lhs op 'v1|v2'` part of a condition summary; `None` for a non-negated `Any`, which is
+/// always true and therefore left out.
+fn format_condition_part(lhs: &str, negate: bool, op: &str, values: &[&str]) -> Option<String> {
+    if op.eq_ignore_ascii_case("Any") && !negate {
+        return None;
+    }
     let neg_prefix = if negate { "!" } else { "" };
-    if values.is_empty() {
+    Some(if values.is_empty() {
         format!("{lhs} {neg_prefix}{op}")
     } else {
         format!("{lhs} {neg_prefix}{op} '{}'", values.join("|"))
-    }
+    })
 }
 
-/// Human-readable summary of a Standard/Premium rule's conditions for the `Rule Condition`
-/// column; `Any` conditions (always true) are omitted. `None` when nothing is left.
+/// Joins condition summary parts with `&&`; `None` when there are none.
+fn join_condition_parts(parts: impl Iterator<Item = String>) -> Option<String> {
+    let parts: Vec<String> = parts.collect();
+    (!parts.is_empty()).then(|| parts.join(" && "))
+}
+
+/// Human-readable summary of a Standard/Premium rule's conditions for the `Rule Condition` column.
 fn summarize_afd_conditions(conditions: &[AfdRuleCondition]) -> Option<String> {
-    let mut parts = Vec::new();
-    for cond in conditions {
+    join_condition_parts(conditions.iter().filter_map(|cond| {
         let params = &cond.parameters;
-        let op = json_str(params, "operator").unwrap_or("");
-        let negate = params
-            .get("negateCondition")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if op.eq_ignore_ascii_case("Any") && !negate {
-            continue;
-        }
-        let values = string_values(params.get("matchValues"));
         let lhs = match non_empty_trimmed(json_str(params, "selector")) {
             Some(sel) => format!("{}[{sel}]", cond.name),
             None => cond.name.clone(),
         };
-        parts.push(format_condition_part(&lhs, negate, op, &values));
-    }
-    (!parts.is_empty()).then(|| parts.join(" && "))
+        format_condition_part(
+            &lhs,
+            is_negated(params),
+            json_str(params, "operator").unwrap_or(""),
+            &string_values(params.get("matchValues")),
+        )
+    }))
 }
 
 /// Classic counterpart of [`summarize_afd_conditions`] for rules-engine `matchConditions`.
 fn summarize_classic_conditions(conditions: &[Value]) -> Option<String> {
-    let mut parts = Vec::new();
-    for cond in conditions {
-        let var = json_str(cond, "rulesEngineMatchVariable").unwrap_or("Match");
-        let op = json_str(cond, "rulesEngineOperator").unwrap_or("");
-        let negate = cond
-            .get("negateCondition")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if op.eq_ignore_ascii_case("Any") && !negate {
-            continue;
-        }
-        let values = string_values(cond.get("rulesEngineMatchValue"));
-        parts.push(format_condition_part(var, negate, op, &values));
-    }
-    (!parts.is_empty()).then(|| parts.join(" && "))
+    join_condition_parts(conditions.iter().filter_map(|cond| {
+        format_condition_part(
+            json_str(cond, "rulesEngineMatchVariable").unwrap_or("Match"),
+            is_negated(cond),
+            json_str(cond, "rulesEngineOperator").unwrap_or(""),
+            &string_values(cond.get("rulesEngineMatchValue")),
+        )
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2022,13 +2060,9 @@ enum RuleEffect {
     /// `RouteConfigurationOverride` / `OriginGroupOverride` actions: normalized IDs of the origin
     /// groups the rule can send traffic to (one per action, in action order).
     OverrideOriginGroups(Vec<String>),
-    /// `UrlRedirect` actions (only relevant when the rule has no origin group override).
-    Redirect {
-        /// Formatted redirect target of every `UrlRedirect` action.
-        targets: Vec<String>,
-        /// `targets` joined with `, ` (what an unconditional redirect reports).
-        joined: String,
-    },
+    /// `UrlRedirect` actions of a rule without an origin group override: their formatted targets,
+    /// joined with `, `.
+    Redirect(String),
 }
 
 /// A Rule Set rule reduced to what matters for the FQDN -> origin mapping.
@@ -2037,20 +2071,26 @@ enum RuleEffect {
 /// cannot change where traffic goes and are dropped at compile time.
 #[derive(Debug)]
 struct CompiledAfdRule<'a> {
+    /// Rule name.
     name: &'a str,
+    /// `false` when the rule is disabled.
     enabled: bool,
     /// `matchProcessingBehavior == Stop`: later rules are not evaluated once this one matched.
     stop_processing: bool,
+    /// Compiled match conditions.
     conditions: Vec<CompiledCondition>,
     /// `Rule Condition` column text: condition summary plus `[rewrite -> dest]` when the rule also rewrites the URL.
     description: Option<String>,
+    /// Where the rule sends matching traffic.
     effect: RuleEffect,
 }
 
 /// A Rule Set with its routing-relevant rules, in evaluation (`order`) order.
 #[derive(Debug)]
 struct CompiledRuleSet<'a> {
+    /// Rule Set name.
     name: &'a str,
+    /// Rules that can override the origin group or redirect.
     rules: Vec<CompiledAfdRule<'a>>,
 }
 
@@ -2089,10 +2129,7 @@ fn compile_afd_rule(rule: &AfdRule) -> Option<CompiledAfdRule<'_>> {
     let effect = if !og_ids.is_empty() {
         RuleEffect::OverrideOriginGroups(og_ids)
     } else if !redirects.is_empty() {
-        RuleEffect::Redirect {
-            joined: redirects.join(", "),
-            targets: redirects,
-        }
+        RuleEffect::Redirect(redirects.join(", "))
     } else {
         return None;
     };
@@ -2119,10 +2156,13 @@ fn compile_afd_rule(rule: &AfdRule) -> Option<CompiledAfdRule<'_>> {
 
 /// A redirect rule that applies to 100% of an FQDN's traffic on a route.
 struct UnconditionalRedirect<'a> {
+    /// Name of the Rule Set holding the rule.
     rule_set: &'a str,
+    /// Rule name.
     rule: &'a str,
     /// Formatted redirect target(s).
     target: &'a str,
+    /// `Rule Condition` column text.
     condition: Option<&'a str>,
 }
 
@@ -2132,10 +2172,11 @@ struct RuleSetOutcome<'a> {
     /// An enabled, exhaustive rule overrides or redirects all traffic, so the route's placeholder
     /// `originGroup` is unreachable.
     suppress_primary_og: bool,
+    /// The redirect that ended the evaluation, if any.
     unconditional_redirect: Option<UnconditionalRedirect<'a>>,
     /// Origin group overrides that can match, collapsed per `(rule set, origin group, enabled)`.
     grouped_overrides: Vec<GroupedRuleOverride<'a>>,
-    /// Redirect targets of rules that only match part of the traffic.
+    /// Redirect targets of rules that only match part of the traffic (or are disabled).
     conditional_redirects: Vec<&'a str>,
 }
 
@@ -2178,20 +2219,18 @@ fn evaluate_rule_sets<'a>(
                         }
                     }
                 }
-                RuleEffect::Redirect { targets, joined } => {
+                RuleEffect::Redirect(target) => {
                     if rule.enabled && conditions_cover_fqdn(&rule.conditions, fqdn) {
                         outcome.suppress_primary_og = true;
                         outcome.unconditional_redirect = Some(UnconditionalRedirect {
                             rule_set: rs.name,
                             rule: rule.name,
-                            target: joined,
+                            target,
                             condition: rule.description.as_deref(),
                         });
                         break 'rulesets;
                     }
-                    outcome
-                        .conditional_redirects
-                        .extend(targets.iter().map(String::as_str));
+                    outcome.conditional_redirects.push(target);
                 }
             }
         }
@@ -2210,7 +2249,9 @@ struct AfdCustomDomainInfo {
 
 /// One `afdEndpoint` with its derived flags.
 struct AfdEndpointView<'a> {
+    /// Endpoint name.
     name: &'a str,
+    /// `false` when the endpoint is disabled.
     enabled: bool,
     /// Normalized default `*.azurefd.net` hostname.
     default_fqdn: Option<String>,
@@ -2218,38 +2259,38 @@ struct AfdEndpointView<'a> {
 
 /// A frontend FQDN served by a route.
 struct RouteFqdn<'a> {
+    /// Normalized hostname.
     fqdn: &'a str,
     /// `Custom Domain` or `Default (*.azurefd.net)`.
     fqdn_type: &'static str,
+    /// Domain validation state text when the custom domain is not validated.
     domain_disabled: Option<&'a str>,
 }
 
 /// Per-profile state shared by all routes while building Standard/Premium rows.
 struct AfdRouteBuilder<'a> {
+    /// The fetched profile.
     details: &'a AfdProfileDetails,
+    /// Row factory carrying the profile identity.
     base: ProfileRows<'a>,
     /// Rule Sets compiled once per profile, keyed by normalized Rule Set ID.
     rule_sets: HashMap<&'a str, CompiledRuleSet<'a>>,
-    /// Custom domains that have a hostname, in ARM order.
-    custom_domains: Vec<AfdCustomDomainInfo>,
-    /// Normalized custom domain ID -> index into `custom_domains`.
-    custom_domain_index: HashMap<String, usize>,
-    /// Every FQDN (custom domains + default endpoint names) onboarded on the profile.
-    known_fqdns: HashSet<String>,
-    /// Same FQDNs as `known_fqdns`, in a stable order, used to discover DNS CNAME aliases.
-    hosts_for_cname: Vec<String>,
+    /// Custom domains that have a hostname, keyed by normalized ID.
+    custom_domains: BTreeMap<String, AfdCustomDomainInfo>,
+    /// Every onboarded FQDN (custom domains, then default endpoint names), in ARM order; used to
+    /// discover DNS CNAME aliases.
+    hosts: Vec<String>,
 }
 
 impl<'a> AfdRouteBuilder<'a> {
+    /// Indexes the custom domains and compiles the Rule Sets of one profile.
     fn new(
         details: &'a AfdProfileDetails,
         sku_name: &'a str,
         subscription_name: Option<&'a str>,
     ) -> Self {
-        let mut custom_domains = Vec::new();
-        let mut custom_domain_index = HashMap::new();
-        let mut known_fqdns = HashSet::new();
-        let mut hosts_for_cname = Vec::new();
+        let mut custom_domains = BTreeMap::new();
+        let mut hosts = Vec::new();
 
         for cd in &details.custom_domains {
             let Some(fqdn) = cd.properties.host_name.as_deref().and_then(normalize_fqdn) else {
@@ -2259,33 +2300,27 @@ impl<'a> AfdRouteBuilder<'a> {
             let validation_disabled =
                 non_empty_trimmed(cd.properties.domain_validation_state.as_deref())
                     .filter(|v| {
-                        v.eq_ignore_ascii_case("Pending")
-                            || v.eq_ignore_ascii_case("TimedOut")
-                            || v.eq_ignore_ascii_case("Rejected")
-                            || v.eq_ignore_ascii_case("Expired")
+                        ["Pending", "TimedOut", "Rejected", "Expired"]
+                            .iter()
+                            .any(|s| v.eq_ignore_ascii_case(s))
                     })
                     .map(|v| format!("Disabled (Domain Validation: {v})"));
-            known_fqdns.insert(fqdn.clone());
-            hosts_for_cname.push(fqdn.clone());
-            let info = AfdCustomDomainInfo {
-                fqdn,
-                validation_disabled,
-            };
-            match custom_domain_index.entry(normalize_resource_id(&cd.id)) {
-                Entry::Occupied(slot) => custom_domains[*slot.get()] = info,
-                Entry::Vacant(slot) => {
-                    slot.insert(custom_domains.len());
-                    custom_domains.push(info);
-                }
-            }
+            hosts.push(fqdn.clone());
+            custom_domains.insert(
+                normalize_resource_id(&cd.id),
+                AfdCustomDomainInfo {
+                    fqdn,
+                    validation_disabled,
+                },
+            );
         }
 
-        for ep in &details.endpoints {
-            if let Some(fqdn) = ep.properties.host_name.as_deref().and_then(normalize_fqdn) {
-                known_fqdns.insert(fqdn.clone());
-                hosts_for_cname.push(fqdn);
-            }
-        }
+        hosts.extend(
+            details
+                .endpoints
+                .iter()
+                .filter_map(|ep| ep.host_name.as_deref().and_then(normalize_fqdn)),
+        );
 
         let rule_sets = details
             .rule_sets
@@ -2312,21 +2347,19 @@ impl<'a> AfdRouteBuilder<'a> {
             },
             rule_sets,
             custom_domains,
-            custom_domain_index,
-            known_fqdns,
-            hosts_for_cname,
+            hosts,
         }
     }
 
     /// Emits the rows of one route: for every FQDN it serves, the default origin group (unless a
     /// rule makes it unreachable), the Rule Set overrides that can match, and an unconditional
-    /// redirect when one applies. Marks the custom domains the route is attached to in
+    /// redirect when one applies. Adds the IDs of the custom domains the route is attached to to
     /// `routed_custom_domains`; returns whether the route serves the endpoint's default domain.
-    fn emit_route(
-        &self,
+    fn emit_route<'s>(
+        &'s self,
         ep: &AfdEndpointView<'_>,
         route: &AfdRoute,
-        routed_custom_domains: &mut [bool],
+        routed_custom_domains: &mut HashSet<&'s str>,
         out: &mut Vec<FrontDoorRouteRecord>,
     ) -> bool {
         let props = &route.properties;
@@ -2338,9 +2371,11 @@ impl<'a> AfdRouteBuilder<'a> {
             let Some(cd_id) = cd_ref.id.as_deref() else {
                 continue;
             };
-            if let Some(&idx) = self.custom_domain_index.get(&normalize_resource_id(cd_id)) {
-                routed_custom_domains[idx] = true;
-                let cd = &self.custom_domains[idx];
+            if let Some((id, cd)) = self
+                .custom_domains
+                .get_key_value(&normalize_resource_id(cd_id))
+            {
+                routed_custom_domains.insert(id);
                 route_fqdns.push(RouteFqdn {
                     fqdn: &cd.fqdn,
                     fqdn_type: "Custom Domain",
@@ -2381,11 +2416,7 @@ impl<'a> AfdRouteBuilder<'a> {
             .filter_map(|rs_ref| rs_ref.id.as_deref())
             .filter_map(|rs_id| self.rule_sets.get(normalize_resource_id(rs_id).as_str()))
             .collect();
-        let catalog = OriginCatalog {
-            groups: &self.details.origin_groups,
-            labels: &AFD_ORIGIN_LABELS,
-        };
-
+        let first_row = out.len();
         for route_fqdn in &route_fqdns {
             let target = RouteTarget {
                 endpoint_name: ep.name,
@@ -2394,7 +2425,7 @@ impl<'a> AfdRouteBuilder<'a> {
                 patterns: &route_patterns,
                 accepted_protocols: &route_protocols,
                 route_name: &route.name,
-                origin_path: route_origin_path.as_deref(),
+                origin_path: route_origin_path,
                 domain_disabled: route_fqdn.domain_disabled,
                 parent_enabled: ep.enabled,
                 parent_label: "Endpoint",
@@ -2409,13 +2440,9 @@ impl<'a> AfdRouteBuilder<'a> {
                     emit_origin_rows(
                         &self.base,
                         &target,
-                        &OriginSelection {
-                            origin_routing: "Default (Route)",
-                            rule_condition: None,
-                            rule_enabled: true,
-                            group_id_norm: og_id_norm,
-                        },
-                        &catalog,
+                        &OriginSelection::default_route(og_id_norm),
+                        &self.details.origin_groups,
+                        &self.details.failures.origin_groups,
                         out,
                     );
                 } else if outcome.grouped_overrides.is_empty() {
@@ -2433,54 +2460,62 @@ impl<'a> AfdRouteBuilder<'a> {
                             ),
                         )
                     };
-                    out.push(self.base.routed(
-                        &target.without_origin_path(),
-                        origin_routing,
-                        None,
-                        None,
-                        status,
-                        target.state(true, true),
-                    ));
+                    out.push(
+                        self.base
+                            .without_origin(&target, origin_routing, None, status),
+                    );
                 }
             }
 
-            // 2. Origin groups reached via matching Rule Set overrides (collapsed when same RuleSet targets same OriginGroup)
-            for grp in &outcome.grouped_overrides {
-                let origin_routing = grp.origin_routing_label();
-                let rule_condition = grp.combined_condition();
-                emit_origin_rows(
-                    &self.base,
-                    &target,
-                    &OriginSelection {
-                        origin_routing: &origin_routing,
-                        rule_condition: rule_condition.as_deref(),
-                        rule_enabled: grp.rule_enabled,
-                        group_id_norm: grp.og_id_norm,
-                    },
-                    &catalog,
-                    out,
-                );
-            }
+            // 2. Origin groups reached via matching Rule Set overrides.
+            emit_override_rows(
+                &self.base,
+                &target,
+                &outcome.grouped_overrides,
+                &self.details.origin_groups,
+                &self.details.failures.origin_groups,
+                out,
+            );
 
-            // 3. Unconditional redirect rule terminating this route before reaching the placeholder originGroup
+            // 3. Unconditional redirect, reported only when no override row was emitted.
             if let Some(redirect) = &outcome.unconditional_redirect
                 && outcome.grouped_overrides.is_empty()
             {
-                out.push(self.base.routed(
-                    &target.without_origin_path(),
+                out.push(self.base.without_origin(
+                    &target,
                     &format!(
                         "Redirected by RuleSet '{}' (rule: {})",
                         redirect.rule_set, redirect.rule
                     ),
                     redirect.condition,
-                    None,
                     format!("No Origin (Redirect Only -> {})", redirect.target),
-                    target.state(true, true),
                 ));
             }
         }
 
+        // Overrides of an unlisted Rule Set are unknown, so every row of the route says so.
+        for rs_id in props.rule_sets.iter().filter_map(|rs| rs.id.as_deref()) {
+            if let Some(name) = self
+                .details
+                .failures
+                .rule_sets
+                .get(&normalize_resource_id(rs_id))
+            {
+                flag_rows(
+                    &mut out[first_row..],
+                    &format!("RuleSet '{name}' not listed"),
+                );
+            }
+        }
+
         default_domain_routed
+    }
+}
+
+/// Appends ` [<note>]` to the `Origin Routing` of `rows`, flagging that they rest on incomplete data.
+fn flag_rows(rows: &mut [FrontDoorRouteRecord], note: &str) {
+    for row in rows {
+        row.origin_routing = format!("{} [{note}]", row.origin_routing);
     }
 }
 
@@ -2492,9 +2527,10 @@ impl<'a> AfdRouteBuilder<'a> {
 ///    Rule Set rule overrides or redirects 100% of the traffic (ARM requires a placeholder
 ///    `originGroup` on every route, so the placeholder must be suppressed in that case);
 /// 2. one `Changed by RuleSet` row set per Rule Set / origin group override that can match;
-/// 3. a `Redirect Only` row when a matching rule redirects instead of forwarding.
+/// 3. a `Redirected by RuleSet` row when an unconditional redirect applies and (2) is empty.
 ///
-/// FQDNs that no route serves are emitted afterwards as unrouted / unlinked / dangling rows.
+/// FQDNs that no route serves are emitted afterwards as unrouted / unlinked / dangling rows; when
+/// routes could not be listed they read `Routes Not Listed` instead of claiming there are none.
 fn build_afd_route_records(
     details: &AfdProfileDetails,
     sku_name: &str,
@@ -2503,13 +2539,15 @@ fn build_afd_route_records(
     out: &mut Vec<FrontDoorRouteRecord>,
 ) {
     let builder = AfdRouteBuilder::new(details, sku_name, sub_name);
-    let mut routed_custom_domains = vec![false; builder.custom_domains.len()];
+    let mut routed_custom_domains = HashSet::new();
+    let first_row = out.len();
+    let unlisted_routes = &details.failures.endpoint_routes;
 
     for ep in &details.endpoints {
         let view = AfdEndpointView {
             name: &ep.name,
-            enabled: !is_disabled(ep.properties.enabled_state.as_deref()),
-            default_fqdn: ep.properties.host_name.as_deref().and_then(normalize_fqdn),
+            enabled: !is_disabled(ep.enabled_state.as_deref()),
+            default_fqdn: ep.host_name.as_deref().and_then(normalize_fqdn),
         };
         let routes = details
             .routes_by_endpoint
@@ -2524,7 +2562,10 @@ fn build_afd_route_records(
 
         // Default *.azurefd.net domain with zero linked routes
         if !default_domain_routed && let Some(def_fqdn) = view.default_fqdn.as_deref() {
-            let (origin_routing, status) = if routes.is_empty() {
+            let unlisted = unlisted_routes.contains(&normalize_resource_id(&ep.id));
+            let (origin_routing, status) = if unlisted {
+                (ROUTING_ROUTES_UNLISTED, STATUS_ROUTES_UNLISTED)
+            } else if routes.is_empty() {
                 ("No Route", "No Origin (No Routes on Endpoint)")
             } else {
                 (
@@ -2532,10 +2573,12 @@ fn build_afd_route_records(
                     "No Origin (linkToDefaultDomain=Disabled)",
                 )
             };
-            let state = if view.enabled {
-                "Disabled (No Route)"
-            } else {
+            let state = if !view.enabled {
                 "Disabled (Endpoint)"
+            } else if unlisted {
+                STATE_ROUTES_UNLISTED
+            } else {
+                "Disabled (No Route)"
             };
             out.push(builder.base.unrouted(
                 Some(view.name),
@@ -2548,34 +2591,41 @@ fn build_afd_route_records(
         }
     }
 
-    // Custom domains defined on the profile but not associated with any route
-    for (cd, _) in builder
-        .custom_domains
-        .iter()
-        .zip(&routed_custom_domains)
-        .filter(|(_, routed)| !**routed)
-    {
-        let state = cd
-            .validation_disabled
-            .as_deref()
-            .unwrap_or("Disabled (No Route)");
+    // Custom domains defined on the profile but not associated with any (listed) route
+    let (origin_routing, status, unrouted_state) = if unlisted_routes.is_empty() {
+        (
+            "No Route",
+            "No Origin (Unassociated Custom Domain)",
+            "Disabled (No Route)",
+        )
+    } else {
+        (
+            ROUTING_ROUTES_UNLISTED,
+            STATUS_ROUTES_UNLISTED,
+            STATE_ROUTES_UNLISTED,
+        )
+    };
+    for (id, cd) in &builder.custom_domains {
+        if routed_custom_domains.contains(id.as_str()) {
+            continue;
+        }
         out.push(builder.base.unrouted(
             None,
             &cd.fqdn,
             "Custom Domain",
-            "No Route",
-            "No Origin (Unassociated Custom Domain)",
-            state,
+            origin_routing,
+            status,
+            cd.validation_disabled.as_deref().unwrap_or(unrouted_state),
         ));
     }
 
     // Azure Public DNS CNAME aliases pointing to this Front Door profile without customDomain onboarding
-    builder.base.emit_unonboarded_cname_rows(
-        &builder.hosts_for_cname,
-        &builder.known_fqdns,
-        dns,
-        out,
-    );
+    let hosts: Vec<&str> = builder.hosts.iter().map(String::as_str).collect();
+    builder.base.emit_unonboarded_cname_rows(&hosts, dns, out);
+
+    if details.failures.custom_domains {
+        flag_rows(&mut out[first_row..], "custom domains not listed");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2589,14 +2639,25 @@ struct ClassicBackendInfo {
     address: Option<String>,
     /// `backendHostHeader`, trimmed (`None` when blank).
     host_header: Option<String>,
+    /// Port used for HTTP to the backend.
     http_port: Option<u16>,
+    /// Port used for HTTPS to the backend.
     https_port: Option<u16>,
+    /// `false` when the backend is disabled.
     enabled: bool,
-    /// `Private Link` / `Private Link (<location>)` when the backend has a `privateLinkResourceId`.
+    /// `privateLinkResourceId`, trimmed (`None` when blank).
+    private_link_id: Option<String>,
+    /// `Private Link` / `Private Link (<location>)`, present with `private_link_id`.
     private_link_note: Option<String>,
 }
 
 impl OriginSource for ClassicBackendInfo {
+    const LABELS: OriginLabels = OriginLabels {
+        missing: "No Origin (Missing Backend Pool)",
+        empty: "No Origin (Empty Backend Pool)",
+        blank: "No Origin (Blank Backend Address)",
+    };
+
     fn view(&self) -> OriginView<'_> {
         OriginView {
             host: self.address.as_deref(),
@@ -2604,6 +2665,7 @@ impl OriginSource for ClassicBackendInfo {
             http_port: self.http_port,
             https_port: self.https_port,
             enabled: self.enabled,
+            private_link_id: self.private_link_id.as_deref(),
             private_link_note: self.private_link_note.clone(),
         }
     }
@@ -2612,23 +2674,28 @@ impl OriginSource for ClassicBackendInfo {
 /// A rules-engine rule that overrides the backend pool.
 #[derive(Debug)]
 struct ClassicEngineOverride {
+    /// Rule name.
     rule_name: String,
     /// Normalized ID of the pool the rule forwards to.
     pool_id_norm: String,
     /// `Rule Condition` column text.
     condition: Option<String>,
+    /// Compiled match conditions.
     conditions: Vec<CompiledCondition>,
 }
 
 /// A Classic rules engine: the counterpart of a Rule Set.
 #[derive(Debug)]
 struct ClassicEngineDetails {
+    /// Rules engine name.
     name: String,
+    /// Backend pool overrides, in ARM order.
     overrides: Vec<ClassicEngineOverride>,
 }
 
 /// A Classic frontend endpoint that has a hostname.
 struct ClassicFrontend {
+    /// Frontend endpoint name.
     name: String,
     /// Normalized hostname.
     fqdn: String,
@@ -2638,30 +2705,28 @@ struct ClassicFrontend {
 
 /// Parses one entry of a Classic backend pool.
 fn parse_classic_backend(backend: &Value) -> ClassicBackendInfo {
-    // Settings normally sit under `properties`; tolerate the flat shape.
-    let props = backend.get("properties").unwrap_or(backend);
+    let props = properties_of(backend);
     let port_of = |key: &str| {
         props
             .get(key)
             .and_then(Value::as_u64)
             .and_then(|n| u16::try_from(n).ok())
     };
+    let private_link_id = non_empty_trimmed(json_str(props, "privateLinkResourceId"));
+    let location = non_empty_trimmed(json_str(props, "privateLinkLocation"));
     ClassicBackendInfo {
         address: non_empty_trimmed(json_str(props, "address")).map(str::to_owned),
         host_header: non_empty_trimmed(json_str(props, "backendHostHeader")).map(str::to_owned),
         http_port: port_of("httpPort"),
         https_port: port_of("httpsPort"),
         enabled: !is_disabled(json_str(props, "enabledState")),
-        private_link_note: non_empty_trimmed(json_str(props, "privateLinkResourceId")).map(|_| {
-            match non_empty_trimmed(json_str(props, "privateLinkLocation")) {
-                Some(loc) => format!("Private Link ({loc})"),
-                None => "Private Link".to_owned(),
-            }
-        }),
+        private_link_id: private_link_id.map(str::to_owned),
+        private_link_note: private_link_id.map(|_| format_private_link_note(None, location)),
     }
 }
 
-/// Parses one rules engine, keeping only the rules that override the backend pool.
+/// Parses one rules engine into `(normalized ID, engine)`, keeping only the rules that override
+/// the backend pool.
 fn parse_classic_engine(engine: &Value, profile_id: &str) -> (String, ClassicEngineDetails) {
     let name = json_str(engine, "name").unwrap_or("rulesEngine").to_owned();
     let id = json_str(engine, "id").map_or_else(
@@ -2669,35 +2734,22 @@ fn parse_classic_engine(engine: &Value, profile_id: &str) -> (String, ClassicEng
         str::to_owned,
     );
 
-    let overrides = engine
-        .pointer("/properties/rules")
-        .or_else(|| engine.get("rules"))
-        .and_then(Value::as_array)
-        .map(|rules| {
-            rules
-                .iter()
-                .filter_map(|rule| {
-                    let pool_id = non_empty_trimmed(pointer_str(
-                        rule,
-                        "/action/routeConfigurationOverride/backendPool/id",
-                    ))?;
-                    let raw_conditions: &[Value] = rule
-                        .get("matchConditions")
-                        .and_then(Value::as_array)
-                        .map_or(&[], Vec::as_slice);
-                    Some(ClassicEngineOverride {
-                        rule_name: json_str(rule, "name").unwrap_or("rule").to_owned(),
-                        pool_id_norm: normalize_resource_id(pool_id),
-                        condition: summarize_classic_conditions(raw_conditions),
-                        conditions: raw_conditions
-                            .iter()
-                            .map(compile_classic_condition)
-                            .collect(),
-                    })
-                })
-                .collect()
+    let overrides = json_items(properties_of(engine), "rules")
+        .iter()
+        .filter_map(|rule| {
+            let pool_id = non_empty_trimmed(pointer_str(
+                rule,
+                "/action/routeConfigurationOverride/backendPool/id",
+            ))?;
+            let conditions = json_items(rule, "matchConditions");
+            Some(ClassicEngineOverride {
+                rule_name: json_str(rule, "name").unwrap_or("rule").to_owned(),
+                pool_id_norm: normalize_resource_id(pool_id),
+                condition: summarize_classic_conditions(conditions),
+                conditions: conditions.iter().map(compile_classic_condition).collect(),
+            })
         })
-        .unwrap_or_default();
+        .collect();
 
     (
         normalize_resource_id(&id),
@@ -2727,9 +2779,11 @@ fn classic_redirect_target(rule_props: &Value) -> Option<String> {
 }
 
 /// Per-profile state shared by all routing rules while building Classic rows. The Classic payload
-/// is indexed once up front: frontends, backend pools and rules engines are looked up by
-/// normalized ID by every routing rule.
+/// is parsed once up front; origin indexing, exposure and route rows all read this model.
 struct ClassicRouteBuilder<'a> {
+    /// The profile's ARG row.
+    row: &'a FrontDoorRow,
+    /// Row factory carrying the profile identity.
     base: ProfileRows<'a>,
     /// `false` when the whole profile is disabled.
     profile_enabled: bool,
@@ -2737,15 +2791,14 @@ struct ClassicRouteBuilder<'a> {
     frontends: Vec<ClassicFrontend>,
     /// Normalized frontend endpoint ID -> index into `frontends`.
     frontend_index: HashMap<String, usize>,
-    /// Normalized pool ID -> `(pool name, backends)`.
-    pools: HashMap<String, (String, Vec<ClassicBackendInfo>)>,
+    /// Backend pools with their backends.
+    pools: OriginGroups<ClassicBackendInfo>,
     /// Normalized rules engine ID -> engine.
     engines: HashMap<String, ClassicEngineDetails>,
-    known_fqdns: HashSet<String>,
-    hosts_for_cname: Vec<String>,
 }
 
 impl<'a> ClassicRouteBuilder<'a> {
+    /// Parses and indexes the frontends, backend pools and rules engines of one profile.
     fn new(
         row: &'a FrontDoorRow,
         profile_enabled: bool,
@@ -2753,28 +2806,16 @@ impl<'a> ClassicRouteBuilder<'a> {
     ) -> Self {
         let props = &row.properties;
 
-        // 1. Index frontendEndpoints.
         let mut frontends = Vec::new();
         let mut frontend_index = HashMap::new();
-        let mut known_fqdns = HashSet::new();
-        let mut hosts_for_cname = Vec::new();
-        for fe in props
-            .get("frontendEndpoints")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let fe_name = json_str(fe, "name").unwrap_or("frontend");
-            let host = fe
-                .pointer("/properties/hostName")
-                .or_else(|| fe.get("hostName"))
-                .and_then(Value::as_str)
-                .and_then(normalize_fqdn);
-            let Some(fqdn) = host else {
+        for fe in json_items(props, "frontendEndpoints") {
+            let name = json_str(fe, "name").unwrap_or("frontend");
+            let Some(fqdn) = json_str(properties_of(fe), "hostName").and_then(normalize_fqdn)
+            else {
                 continue;
             };
             let fe_id = json_str(fe, "id").map_or_else(
-                || format!("{}/frontendEndpoints/{fe_name}", row.id),
+                || format!("{}/frontendEndpoints/{name}", row.id),
                 str::to_owned,
             );
             let fqdn_type = if fqdn.ends_with(".azurefd.net") {
@@ -2782,54 +2823,35 @@ impl<'a> ClassicRouteBuilder<'a> {
             } else {
                 "Custom Domain"
             };
-            known_fqdns.insert(fqdn.clone());
-            hosts_for_cname.push(fqdn.clone());
-            let frontend = ClassicFrontend {
-                name: fe_name.to_owned(),
+            frontend_index.insert(normalize_resource_id(&fe_id), frontends.len());
+            frontends.push(ClassicFrontend {
+                name: name.to_owned(),
                 fqdn,
                 fqdn_type,
-            };
-            match frontend_index.entry(normalize_resource_id(&fe_id)) {
-                Entry::Occupied(slot) => frontends[*slot.get()] = frontend,
-                Entry::Vacant(slot) => {
-                    slot.insert(frontends.len());
-                    frontends.push(frontend);
-                }
-            }
+            });
         }
 
-        // 2. Index backendPools.
-        let mut pools = HashMap::new();
-        for pool in props
-            .get("backendPools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let pool_name = json_str(pool, "name").unwrap_or("backendPool").to_owned();
-            let pool_id = json_str(pool, "id").map_or_else(
-                || format!("{}/backendPools/{pool_name}", row.id),
-                str::to_owned,
-            );
-            let backends = pool
-                .pointer("/properties/backends")
-                .or_else(|| pool.get("backends"))
-                .and_then(Value::as_array)
-                .map(|backends| backends.iter().map(parse_classic_backend).collect())
-                .unwrap_or_default();
-            pools.insert(normalize_resource_id(&pool_id), (pool_name, backends));
-        }
+        let pools = json_items(props, "backendPools")
+            .iter()
+            .map(|pool| {
+                let name = json_str(pool, "name").unwrap_or("backendPool").to_owned();
+                let id = json_str(pool, "id")
+                    .map_or_else(|| format!("{}/backendPools/{name}", row.id), str::to_owned);
+                let backends = json_items(properties_of(pool), "backends")
+                    .iter()
+                    .map(parse_classic_backend)
+                    .collect();
+                (normalize_resource_id(&id), (name, backends))
+            })
+            .collect();
 
-        // 3. Index Classic rulesEngines.
-        let engines = props
-            .get("rulesEngines")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let engines = json_items(props, "rulesEngines")
+            .iter()
             .map(|engine| parse_classic_engine(engine, &row.id))
             .collect();
 
         Self {
+            row,
             base: ProfileRows {
                 subscription_id: &row.subscription_id,
                 subscription_name,
@@ -2842,8 +2864,6 @@ impl<'a> ClassicRouteBuilder<'a> {
             frontend_index,
             pools,
             engines,
-            known_fqdns,
-            hosts_for_cname,
         }
     }
 
@@ -2857,16 +2877,11 @@ impl<'a> ClassicRouteBuilder<'a> {
         out: &mut Vec<FrontDoorRouteRecord>,
     ) {
         let rule_name = json_str(rule, "name").unwrap_or("routingRule");
-        let rule_props = rule.get("properties").unwrap_or(rule);
+        let rule_props = properties_of(rule);
         let rule_enabled = !is_disabled(json_str(rule_props, "enabledState"));
 
         let mut rule_frontends: Vec<&ClassicFrontend> = Vec::new();
-        for fe_ref in rule_props
-            .get("frontendEndpoints")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for fe_ref in json_items(rule_props, "frontendEndpoints") {
             if let Some(fe_id) = json_str(fe_ref, "id")
                 && let Some(&idx) = self.frontend_index.get(&normalize_resource_id(fe_id))
             {
@@ -2896,10 +2911,6 @@ impl<'a> ClassicRouteBuilder<'a> {
         let redirect_target = classic_redirect_target(rule_props);
         let engine = pointer_str(rule_props, "/rulesEngine/id")
             .and_then(|id| self.engines.get(&normalize_resource_id(id)));
-        let catalog = OriginCatalog {
-            groups: &self.pools,
-            labels: &CLASSIC_ORIGIN_LABELS,
-        };
 
         for frontend in rule_frontends {
             let target = RouteTarget {
@@ -2909,7 +2920,7 @@ impl<'a> ClassicRouteBuilder<'a> {
                 patterns: &route_patterns,
                 accepted_protocols: &route_protocols,
                 route_name: rule_name,
-                origin_path: custom_fwd_path.as_deref(),
+                origin_path: custom_fwd_path,
                 domain_disabled: None,
                 parent_enabled: self.profile_enabled,
                 parent_label: "Profile",
@@ -2917,7 +2928,7 @@ impl<'a> ClassicRouteBuilder<'a> {
             };
 
             // Rules-engine rules that can override the backend pool for this FQDN / route.
-            let mut grouped_overrides: Vec<GroupedRuleOverride<'_>> = Vec::new();
+            let mut grouped_overrides = Vec::new();
             if let Some(engine) = engine {
                 for ov in &engine.overrides {
                     if conditions_may_match(&ov.conditions, &frontend.fqdn, &route_patterns_norm) {
@@ -2937,13 +2948,9 @@ impl<'a> ClassicRouteBuilder<'a> {
                 emit_origin_rows(
                     &self.base,
                     &target,
-                    &OriginSelection {
-                        origin_routing: "Default (Route)",
-                        rule_condition: None,
-                        rule_enabled: true,
-                        group_id_norm: pool_id_norm,
-                    },
-                    &catalog,
+                    &OriginSelection::default_route(pool_id_norm),
+                    &self.pools,
+                    &HashSet::new(),
                     out,
                 );
             } else if grouped_overrides.is_empty() {
@@ -2957,92 +2964,60 @@ impl<'a> ClassicRouteBuilder<'a> {
                 } else {
                     "Default (Route)"
                 };
-                out.push(self.base.routed(
-                    &target.without_origin_path(),
-                    origin_routing,
-                    None,
-                    None,
-                    status,
-                    target.state(true, true),
-                ));
-            }
-
-            for grp in &grouped_overrides {
-                let origin_routing = grp.origin_routing_label();
-                let rule_condition = grp.combined_condition();
-                emit_origin_rows(
-                    &self.base,
-                    &target,
-                    &OriginSelection {
-                        origin_routing: &origin_routing,
-                        rule_condition: rule_condition.as_deref(),
-                        rule_enabled: grp.rule_enabled,
-                        group_id_norm: grp.og_id_norm,
-                    },
-                    &catalog,
-                    out,
+                out.push(
+                    self.base
+                        .without_origin(&target, origin_routing, None, status),
                 );
             }
+
+            let no_failures = HashSet::new();
+            emit_override_rows(
+                &self.base,
+                &target,
+                &grouped_overrides,
+                &self.pools,
+                &no_failures,
+                out,
+            );
         }
     }
-}
 
-/// Classic counterpart of [`build_afd_route_records`]: routing rules play the role of routes
-/// (frontend endpoints + patterns + accepted protocols), backend pools the role of origin groups,
-/// and rules engines the role of Rule Sets (they can override the backend pool or redirect).
-///
-/// `profile_enabled` is `false` for disabled profiles, whose rows are kept with a
-/// `Disabled (Profile)` state.
-fn build_classic_route_records(
-    row: &FrontDoorRow,
-    profile_enabled: bool,
-    sub_name: Option<&str>,
-    dns: &DnsIndex,
-    out: &mut Vec<FrontDoorRouteRecord>,
-) {
-    let builder = ClassicRouteBuilder::new(row, profile_enabled, sub_name);
+    /// Classic counterpart of [`build_afd_route_records`]: routing rules play the role of routes
+    /// (frontend endpoints + patterns + accepted protocols), backend pools the role of origin
+    /// groups, and rules engines the role of Rule Sets (only their backend pool overrides are
+    /// reported). Rows of disabled profiles are kept with a `Disabled (Profile)` state.
+    fn build_route_records(&self, dns: &DnsIndex, out: &mut Vec<FrontDoorRouteRecord>) {
+        let mut routed_frontends = vec![false; self.frontends.len()];
+        for rule in json_items(&self.row.properties, "routingRules") {
+            self.emit_routing_rule(rule, &mut routed_frontends, out);
+        }
 
-    // Walk routingRules
-    let mut routed_frontends = vec![false; builder.frontends.len()];
-    for rule in row
-        .properties
-        .get("routingRules")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        builder.emit_routing_rule(rule, &mut routed_frontends, out);
+        // Unrouted Classic frontendEndpoints (including default *.azurefd.net)
+        let state = if self.profile_enabled {
+            "Disabled (No Route)"
+        } else {
+            "Disabled (Profile)"
+        };
+        for (frontend, _) in self
+            .frontends
+            .iter()
+            .zip(&routed_frontends)
+            .filter(|(_, routed)| !**routed)
+        {
+            out.push(self.base.unrouted(
+                Some(&frontend.name),
+                &frontend.fqdn,
+                frontend.fqdn_type,
+                "No Route",
+                "No Origin (Unrouted Frontend)",
+                state,
+            ));
+        }
+
+        // Dangling / unonboarded Azure DNS CNAMEs targeting Classic Front Door
+        let hosts: Vec<&str> = self.frontends.iter().map(|f| f.fqdn.as_str()).collect();
+        self.base.emit_unonboarded_cname_rows(&hosts, dns, out);
     }
-
-    // Unrouted Classic frontendEndpoints (including default *.azurefd.net)
-    let state = if profile_enabled {
-        "Disabled (No Route)"
-    } else {
-        "Disabled (Profile)"
-    };
-    for (frontend, _) in builder
-        .frontends
-        .iter()
-        .zip(&routed_frontends)
-        .filter(|(_, routed)| !**routed)
-    {
-        out.push(builder.base.unrouted(
-            Some(&frontend.name),
-            &frontend.fqdn,
-            frontend.fqdn_type,
-            "No Route",
-            "No Origin (Unrouted Frontend)",
-            state,
-        ));
-    }
-
-    // Dangling / unonboarded Azure DNS CNAMEs targeting Classic Front Door
-    builder.base.emit_unonboarded_cname_rows(
-        &builder.hosts_for_cname,
-        &builder.known_fqdns,
-        dns,
-        out,
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3059,57 +3034,6 @@ fn origin_routing_sort_rank(origin_routing: &str) -> u8 {
         2
     } else {
         3
-    }
-}
-
-/// Borrowed identity of a route row for deduplication.
-///
-/// Rows are duplicates when all of these fields are equal ignoring ASCII case. Hashing and
-/// comparing the borrowed fields directly avoids allocating a lowercase copy of every field of
-/// every row (there can be hundreds of thousands of rows).
-struct DedupKey<'a>(&'a FrontDoorRouteRecord);
-
-impl DedupKey<'_> {
-    fn fields(&self) -> [&str; 13] {
-        let r = self.0;
-        [
-            &r.subscription_id,
-            &r.resource_group,
-            &r.front_door_name,
-            &r.sku,
-            r.endpoint_name.as_deref().unwrap_or(""),
-            &r.fqdn,
-            &r.patterns,
-            &r.accepted_protocols,
-            &r.route,
-            &r.origin_routing,
-            r.origin_group.as_deref().unwrap_or(""),
-            r.origin_path.as_deref().unwrap_or(""),
-            r.raw_origin_target.as_deref().unwrap_or(""),
-        ]
-    }
-}
-
-impl PartialEq for DedupKey<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.fields()
-            .iter()
-            .zip(other.fields())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    }
-}
-
-impl Eq for DedupKey<'_> {}
-
-impl Hash for DedupKey<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for field in self.fields() {
-            for byte in field.bytes() {
-                state.write_u8(byte.to_ascii_lowercase());
-            }
-            // Separator so that `["ab", "c"]` and `["a", "bc"]` hash differently.
-            state.write_u8(0xff);
-        }
     }
 }
 
@@ -3149,22 +3073,36 @@ fn deduplicate_and_sort_fd_routes(routes: &mut Vec<FrontDoorRouteRecord>) {
         )
     });
 
-    // Decide per row first (the set borrows `routes`), then drop the rejected rows.
-    let mut seen: HashSet<DedupKey<'_>> = HashSet::with_capacity(routes.len());
-    let keep: Vec<bool> = routes.iter().map(|r| seen.insert(DedupKey(r))).collect();
-    drop(seen);
-    let mut keep = keep.into_iter();
-    routes.retain(|_| keep.next().unwrap_or(true));
+    let mut seen = HashSet::with_capacity(routes.len());
+    routes.retain(|r| seen.insert(dedup_key(r)));
+}
+
+/// Identity of a route row: rows with equal keys (the listed columns, ignoring ASCII case) are
+/// duplicates.
+fn dedup_key(r: &FrontDoorRouteRecord) -> String {
+    let mut key = [
+        &r.subscription_id,
+        &r.resource_group,
+        &r.front_door_name,
+        &r.sku,
+        r.endpoint_name.as_deref().unwrap_or(""),
+        &r.fqdn,
+        &r.patterns,
+        &r.accepted_protocols,
+        &r.route,
+        &r.origin_routing,
+        r.origin_group.as_deref().unwrap_or(""),
+        r.origin_path.as_deref().unwrap_or(""),
+        r.raw_origin_target.as_deref().unwrap_or(""),
+    ]
+    .join("\0");
+    key.make_ascii_lowercase();
+    key
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Test-only shortcut: a Classic profile that must not produce any exposure.
-    fn is_classic_front_door_inactive_or_migrated(props: &Value) -> bool {
-        is_classic_front_door_migrated_or_deleting(props) || is_classic_front_door_disabled(props)
-    }
 
     #[test]
     fn matches_origin_hosts_and_private_link_subresource_ids() {
@@ -3191,7 +3129,7 @@ mod tests {
             "enabledState": "Enabled",
             "resourceState": "Migrated"
         });
-        assert!(is_classic_front_door_inactive_or_migrated(
+        assert!(is_classic_front_door_migrated_or_deleting(
             &migrated_by_state
         ));
 
@@ -3202,14 +3140,15 @@ mod tests {
                 "MigratedTo": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Cdn/profiles/afd1"
             }
         });
-        assert!(is_classic_front_door_inactive_or_migrated(&migrated_by_ext));
+        assert!(is_classic_front_door_migrated_or_deleting(&migrated_by_ext));
 
         let active = serde_json::json!({
             "enabledState": "Enabled",
             "resourceState": "Enabled",
             "extendedProperties": {}
         });
-        assert!(!is_classic_front_door_inactive_or_migrated(&active));
+        assert!(!is_classic_front_door_migrated_or_deleting(&active));
+        assert!(!is_classic_front_door_disabled(&active));
     }
 
     #[test]
@@ -3359,24 +3298,22 @@ mod tests {
         );
 
         let details = AfdProfileDetails {
+            failures: ListingFailures::default(),
             row: FrontDoorRow {
                 id: profile_id.to_owned(),
                 name: "afd-main".to_owned(),
                 resource_type: "Microsoft.Cdn/profiles".to_owned(),
                 subscription_id: "sub1".to_owned(),
-                tenant_id: None,
                 resource_group: "rg1".to_owned(),
-                location: Some("Global".to_owned()),
                 sku_name: "Premium_AzureFrontDoor".to_owned(),
                 properties: Value::Null,
+                rules_engines_unlisted: false,
             },
             endpoints: vec![AfdEndpoint {
                 id: ep_id,
                 name: "ep-web".to_owned(),
-                properties: AfdEndpointProperties {
-                    host_name: Some("ep-web-abc123.z01.azurefd.net".to_owned()),
-                    enabled_state: Some("Enabled".to_owned()),
-                },
+                host_name: Some("ep-web-abc123.z01.azurefd.net".to_owned()),
+                enabled_state: Some("Enabled".to_owned()),
             }],
             custom_domains: vec![
                 AfdCustomDomain {
@@ -3491,28 +3428,106 @@ mod tests {
     }
 
     #[test]
-    fn classic_skips_migrated_everywhere_but_keeps_disabled_non_migrated_in_fd_routes() {
-        let fd_id = "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/frontDoors/fd-classic";
-        let migrated_props = serde_json::json!({
-            "enabledState": "Enabled",
-            "resourceState": "Enabled",
-            "extendedProperties": {
-                "MigratedTo": "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Cdn/profiles/afd-new"
+    fn failed_listings_are_marked_instead_of_reading_as_missing_configuration() {
+        let route = AfdRoute {
+            name: "r1".to_owned(),
+            properties: AfdRouteProperties {
+                origin_group: Some(ResourceRef {
+                    id: Some("/p/originGroups/og".to_owned()),
+                }),
+                rule_sets: vec![ResourceRef {
+                    id: Some("/p/ruleSets/rsX".to_owned()),
+                }],
+                ..Default::default()
             },
-            "frontendEndpoints": [
-                { "id": format!("{fd_id}/frontendEndpoints/fe1"), "name": "fe1", "properties": { "hostName": "fd-classic.azurefd.net" } }
-            ]
-        });
-        assert!(is_classic_front_door_migrated_or_deleting(&migrated_props));
+        };
+        let endpoint = |name: &str| AfdEndpoint {
+            id: format!("/p/afdEndpoints/{name}"),
+            name: name.to_owned(),
+            host_name: Some(format!("{name}.z01.azurefd.net")),
+            enabled_state: None,
+        };
+        let details = AfdProfileDetails {
+            failures: ListingFailures {
+                custom_domains: false,
+                endpoint_routes: HashSet::from(["/p/afdendpoints/ep1".to_owned()]),
+                origin_groups: HashSet::from(["/p/origingroups/og".to_owned()]),
+                rule_sets: HashMap::from([("/p/rulesets/rsx".to_owned(), "rsX".to_owned())]),
+                messages: Vec::new(),
+            },
+            row: FrontDoorRow {
+                id: "/p".to_owned(),
+                name: "afd".to_owned(),
+                resource_type: "Microsoft.Cdn/profiles".to_owned(),
+                subscription_id: "s".to_owned(),
+                resource_group: "rg".to_owned(),
+                sku_name: String::new(),
+                properties: Value::Null,
+                rules_engines_unlisted: false,
+            },
+            endpoints: vec![endpoint("ep1"), endpoint("ep2")],
+            custom_domains: Vec::new(),
+            origin_groups: HashMap::new(),
+            routes_by_endpoint: HashMap::from([("/p/afdendpoints/ep2".to_owned(), vec![route])]),
+            rule_sets: HashMap::new(),
+        };
+        let mut out = Vec::new();
+        build_afd_route_records(&details, "Standard", None, &DnsIndex::default(), &mut out);
 
+        let row = |fqdn: &str| out.iter().find(|r| r.fqdn.starts_with(fqdn)).unwrap();
+        assert_eq!(row("ep1.").origin_routing, "Routes Not Listed");
+        assert_eq!(row("ep1.").state, "Unknown (Routes Not Listed)");
+        assert_eq!(
+            row("ep2.").origin_routing,
+            "Default (Route) [RuleSet 'rsX' not listed]"
+        );
+        assert_eq!(
+            row("ep2.").origin_resolution_status,
+            "No Origin (Origin Listing Failed)"
+        );
+    }
+
+    #[test]
+    fn wildcard_fqdn_keeps_rules_for_subdomains_without_treating_them_as_exhaustive() {
+        let eval = |op, negate, value: &str| {
+            eval_host_condition("*.contoso.com", op, negate, &[value.to_owned()])
+        };
+        // Only some hosts of the wildcard satisfy these, so the rule is kept but not exhaustive.
+        assert_eq!(eval(ConditionOp::Equal, false, "api.contoso.com"), None);
+        assert_eq!(eval(ConditionOp::Equal, true, "api.contoso.com"), None);
+        assert_eq!(eval(ConditionOp::BeginsWith, false, "api."), None);
+        // Holds for every host, or for none.
+        assert_eq!(
+            eval(ConditionOp::EndsWith, false, "contoso.com"),
+            Some(true)
+        );
+        assert_eq!(
+            eval(ConditionOp::Equal, false, "www.fabrikam.com"),
+            Some(false)
+        );
+        assert_eq!(
+            eval(ConditionOp::EndsWith, false, ".fabrikam.com"),
+            Some(false)
+        );
+
+        let uri = CompiledCondition {
+            target: ConditionTarget::uri(&["https://api.contoso.com/v1"]),
+            op: ConditionOp::BeginsWith,
+            negate: false,
+        };
+        assert!(condition_may_match(&uri, "*.contoso.com", &[]));
+        assert!(!condition_may_match(&uri, "*.fabrikam.com", &[]));
+    }
+
+    #[test]
+    fn classic_keeps_disabled_profile_rows_and_indexes_parsed_backends() {
+        let fd_id = "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/frontDoors/fd-classic";
         let disabled_classic_row = FrontDoorRow {
             id: fd_id.to_owned(),
             name: "fd-classic".to_owned(),
             resource_type: "Microsoft.Network/frontDoors".to_owned(),
             subscription_id: "sub1".to_owned(),
-            tenant_id: None,
             resource_group: "rg1".to_owned(),
-            location: Some("global".to_owned()),
             sku_name: String::new(),
             properties: serde_json::json!({
                 "enabledState": "Disabled",
@@ -3583,23 +3598,21 @@ mod tests {
                     }
                 ]
             }),
+            rules_engines_unlisted: false,
         };
 
-        assert!(!is_classic_front_door_migrated_or_deleting(
-            &disabled_classic_row.properties
-        ));
         assert!(is_classic_front_door_disabled(
             &disabled_classic_row.properties
         ));
 
+        let builder = ClassicRouteBuilder::new(&disabled_classic_row, false, Some("Sub 1"));
+        let mut origin_index = FrontDoorOriginIndex::default();
+        index_origins(&builder.pools, &mut origin_index);
+        assert!(origin_index.targets_host("backend1.contoso.com"));
+        assert!(origin_index.targets_host("backend2.contoso.com"));
+
         let mut out = Vec::new();
-        build_classic_route_records(
-            &disabled_classic_row,
-            false,
-            Some("Sub 1"),
-            &DnsIndex::default(),
-            &mut out,
-        );
+        builder.build_route_records(&DnsIndex::default(), &mut out);
 
         assert_eq!(out.len(), 3);
         assert!(
@@ -3628,22 +3641,30 @@ mod tests {
         let cd_app = format!("{profile_id}/customDomains/cd-app");
         let cd_other = format!("{profile_id}/customDomains/cd-other");
 
-        let og_app_rm = format!("{profile_id}/originGroups/og-app-rm");
-        let og_app_to = format!("{profile_id}/originGroups/og-app-to");
-        let og_other_to = format!("{profile_id}/originGroups/og-other-to");
-        let og_nac = format!("{profile_id}/originGroups/og-nac");
+        let og_app_primary = format!("{profile_id}/originGroups/og-app-primary");
+        let og_app_secondary = format!("{profile_id}/originGroups/og-app-secondary");
+        let og_other_secondary = format!("{profile_id}/originGroups/og-other-secondary");
+        let og_config = format!("{profile_id}/originGroups/og-config");
         let og_fake = format!("{profile_id}/originGroups/og-placeholder");
 
-        let rs_balance = format!("{profile_id}/ruleSets/Bilanciamento");
+        let rs_balance = format!("{profile_id}/ruleSets/LoadBalancing");
         let rs_cors = format!("{profile_id}/ruleSets/CORS");
-        let rs_redir = format!("{profile_id}/ruleSets/UrlRedirectMigrated1");
+        let rs_redir = format!("{profile_id}/ruleSets/HttpsRedirect");
 
         let mut origin_groups = HashMap::new();
         for (id, name, host) in [
-            (&og_app_rm, "og-app-rm", "rm.app.contoso.com"),
-            (&og_app_to, "og-app-to", "to.app.contoso.com"),
-            (&og_other_to, "og-other-to", "to.other.contoso.com"),
-            (&og_nac, "og-nac", "nac.contoso.com"),
+            (&og_app_primary, "og-app-primary", "primary.app.contoso.com"),
+            (
+                &og_app_secondary,
+                "og-app-secondary",
+                "secondary.app.contoso.com",
+            ),
+            (
+                &og_other_secondary,
+                "og-other-secondary",
+                "secondary.other.contoso.com",
+            ),
+            (&og_config, "og-config", "config.contoso.com"),
             (&og_fake, "og-placeholder", "fake.contoso.com"),
         ] {
             origin_groups.insert(
@@ -3667,7 +3688,7 @@ mod tests {
         routes_by_endpoint.insert(
             normalize_resource_id(&ep_id),
             vec![
-                // Route 1: app.contoso.com on `/.well-known/*` with shared Bilanciamento + CORS ruleSets
+                // Route 1: app.contoso.com on `/.well-known/*` with shared LoadBalancing + CORS ruleSets
                 AfdRoute {
                     name: "route-well-known".to_owned(),
                     properties: AfdRouteProperties {
@@ -3680,7 +3701,7 @@ mod tests {
                         https_redirect: Some("Disabled".to_owned()),
                         origin_path: None,
                         origin_group: Some(ResourceRef {
-                            id: Some(og_app_rm.clone()),
+                            id: Some(og_app_primary.clone()),
                         }),
                         rule_sets: vec![
                             ResourceRef {
@@ -3726,10 +3747,10 @@ mod tests {
         rule_sets.insert(
             normalize_resource_id(&rs_balance),
             AfdRuleSetDetails {
-                name: "Bilanciamento".to_owned(),
+                name: "LoadBalancing".to_owned(),
                 rules: vec![
                     AfdRule {
-                        name: "appTo".to_owned(),
+                        name: "appSecondary".to_owned(),
                         properties: AfdRuleProperties {
                             order: 1,
                             conditions: vec![
@@ -3738,7 +3759,7 @@ mod tests {
                                     parameters: serde_json::json!({
                                         "operator": "IPMatch",
                                         "negateCondition": false,
-                                        "matchValues": ["32.0.0.0/4"]
+                                        "matchValues": ["203.0.113.0/24"]
                                     }),
                                 },
                                 AfdRuleCondition {
@@ -3754,7 +3775,7 @@ mod tests {
                             actions: vec![AfdRuleAction {
                                 name: "RouteConfigurationOverride".to_owned(),
                                 parameters: serde_json::json!({
-                                    "originGroupOverride": { "originGroup": { "id": og_app_to } }
+                                    "originGroupOverride": { "originGroup": { "id": og_app_secondary } }
                                 }),
                             }],
                             match_processing_behavior: Some("Continue".to_owned()),
@@ -3762,7 +3783,7 @@ mod tests {
                         },
                     },
                     AfdRule {
-                        name: "otherTo".to_owned(),
+                        name: "otherSecondary".to_owned(),
                         properties: AfdRuleProperties {
                             order: 2,
                             conditions: vec![AfdRuleCondition {
@@ -3777,7 +3798,7 @@ mod tests {
                             actions: vec![AfdRuleAction {
                                 name: "RouteConfigurationOverride".to_owned(),
                                 parameters: serde_json::json!({
-                                    "originGroupOverride": { "originGroup": { "id": og_other_to } }
+                                    "originGroupOverride": { "originGroup": { "id": og_other_secondary } }
                                 }),
                             }],
                             match_processing_behavior: Some("Continue".to_owned()),
@@ -3793,9 +3814,9 @@ mod tests {
             AfdRuleSetDetails {
                 name: "CORS".to_owned(),
                 rules: vec![
-                    // Disjoint UrlPath (`/nac-conf` on `/.well-known/*`) -> must be pruned!
+                    // Disjoint UrlPath (`/app-config` on `/.well-known/*`) -> must be pruned!
                     AfdRule {
-                        name: "preflightNac".to_owned(),
+                        name: "preflightConfig".to_owned(),
                         properties: AfdRuleProperties {
                             order: 1,
                             conditions: vec![AfdRuleCondition {
@@ -3803,13 +3824,13 @@ mod tests {
                                 parameters: serde_json::json!({
                                     "operator": "BeginsWith",
                                     "negateCondition": false,
-                                    "matchValues": ["/nac-conf"]
+                                    "matchValues": ["/app-config"]
                                 }),
                             }],
                             actions: vec![AfdRuleAction {
                                 name: "RouteConfigurationOverride".to_owned(),
                                 parameters: serde_json::json!({
-                                    "originGroupOverride": { "originGroup": { "id": og_nac } }
+                                    "originGroupOverride": { "originGroup": { "id": og_config } }
                                 }),
                             }],
                             match_processing_behavior: None,
@@ -3832,7 +3853,7 @@ mod tests {
                             actions: vec![AfdRuleAction {
                                 name: "RouteConfigurationOverride".to_owned(),
                                 parameters: serde_json::json!({
-                                    "originGroupOverride": { "originGroup": { "id": og_other_to } }
+                                    "originGroupOverride": { "originGroup": { "id": og_other_secondary } }
                                 }),
                             }],
                             match_processing_behavior: None,
@@ -3846,7 +3867,7 @@ mod tests {
         rule_sets.insert(
             normalize_resource_id(&rs_redir),
             AfdRuleSetDetails {
-                name: "UrlRedirectMigrated1".to_owned(),
+                name: "HttpsRedirect".to_owned(),
                 rules: vec![AfdRule {
                     name: "toHttps".to_owned(),
                     properties: AfdRuleProperties {
@@ -3868,24 +3889,22 @@ mod tests {
         );
 
         let details = AfdProfileDetails {
+            failures: ListingFailures::default(),
             row: FrontDoorRow {
                 id: profile_id.to_owned(),
                 name: "afd-complex".to_owned(),
                 resource_type: "Microsoft.Cdn/profiles".to_owned(),
                 subscription_id: "s1".to_owned(),
-                tenant_id: None,
                 resource_group: "rg1".to_owned(),
-                location: Some("global".to_owned()),
                 sku_name: "Premium_AzureFrontDoor".to_owned(),
                 properties: Value::Null,
+                rules_engines_unlisted: false,
             },
             endpoints: vec![AfdEndpoint {
                 id: ep_id,
                 name: "ep1".to_owned(),
-                properties: AfdEndpointProperties {
-                    host_name: Some("ep1.z01.azurefd.net".to_owned()),
-                    enabled_state: Some("Enabled".to_owned()),
-                },
+                host_name: Some("ep1.z01.azurefd.net".to_owned()),
+                enabled_state: Some("Enabled".to_owned()),
             }],
             custom_domains: vec![
                 AfdCustomDomain {
@@ -3920,15 +3939,15 @@ mod tests {
         );
         deduplicate_and_sort_fd_routes(&mut out);
 
-        // Zero rows should reference `og-placeholder`, `og-other-to`, or `og-nac`!
+        // Zero rows should reference `og-placeholder`, `og-other-secondary`, or `og-config`!
         assert!(out.iter().all(|r| {
             r.origin_group.as_deref() != Some("og-placeholder")
-                && r.origin_group.as_deref() != Some("og-other-to")
-                && r.origin_group.as_deref() != Some("og-nac")
+                && r.origin_group.as_deref() != Some("og-other-secondary")
+                && r.origin_group.as_deref() != Some("og-config")
         }));
 
-        // `app.contoso.com` gets: primary `og-app-rm` (sorted before `Changed by RuleSet` on `route-well-known`),
-        // `Bilanciamento/appTo` -> `og-app-to`, and `redirect-https` -> `No Origin (Redirect Only -> HTTPS)`.
+        // `app.contoso.com` gets: primary `og-app-primary` (sorted before `Changed by RuleSet` on `route-well-known`),
+        // `LoadBalancing/appSecondary` -> `og-app-secondary`, and `redirect-https` -> `No Origin (Redirect Only -> HTTPS)`.
         let app_rows: Vec<&FrontDoorRouteRecord> =
             out.iter().filter(|r| r.fqdn == "app.contoso.com").collect();
         assert_eq!(app_rows.len(), 3);
@@ -3938,21 +3957,20 @@ mod tests {
             .collect();
         assert_eq!(wk_rows.len(), 2);
         assert_eq!(wk_rows[0].origin_routing, "Default (Route)");
-        assert_eq!(wk_rows[0].origin_group.as_deref(), Some("og-app-rm"));
+        assert_eq!(wk_rows[0].origin_group.as_deref(), Some("og-app-primary"));
         assert_eq!(wk_rows[0].accepted_protocols, "HTTPS");
         assert_eq!(
             wk_rows[1].origin_routing,
-            "Changed by RuleSet 'Bilanciamento' (rule: appTo)"
+            "Changed by RuleSet 'LoadBalancing' (rule: appSecondary)"
         );
-        assert_eq!(wk_rows[1].origin_group.as_deref(), Some("og-app-to"));
+        assert_eq!(wk_rows[1].origin_group.as_deref(), Some("og-app-secondary"));
 
         assert!(app_rows.iter().any(|r| {
             r.route == "redirect-https"
                 && r.accepted_protocols == "HTTP"
                 && r.origin_group.is_none()
                 && r.origin_resolution_status == "No Origin (Redirect Only -> HTTPS)"
-                && r.origin_routing
-                    == "Redirected by RuleSet 'UrlRedirectMigrated1' (rule: toHttps)"
+                && r.origin_routing == "Redirected by RuleSet 'HttpsRedirect' (rule: toHttps)"
         }));
     }
 }

@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 use crate::error::{AppError, Result};
 
 /// OAuth2 scope for Azure Resource Manager (ARM) and Azure Resource Graph APIs.
-pub const ARM_SCOPE: &str = "https://management.azure.com/.default";
+const ARM_SCOPE: &str = "https://management.azure.com/.default";
 
 /// Refresh cached tokens before they expire to avoid races on in-flight requests.
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
@@ -35,8 +35,6 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
 pub struct TokenProvider {
     /// Underlying credential (`az` CLI, or `azd` as a fallback) that mints new tokens.
     credential: Arc<dyn TokenCredential>,
-    /// OAuth2 scope requested for every token (see [`ARM_SCOPE`]).
-    scope: &'static str,
     /// Most recently acquired token, if any.
     cached: RwLock<Option<AccessToken>>,
 }
@@ -55,20 +53,19 @@ impl TokenProvider {
             None => DeveloperToolsCredential::new(None).map_err(AppError::Auth)?,
         };
 
-        Ok(Self::from_credential(credential, ARM_SCOPE))
+        Ok(Self::from_credential(credential))
     }
 
-    /// Creates a provider around an arbitrary credential and scope (used by [`TokenProvider::new`]
-    /// and by tests that inject a fake credential).
-    pub fn from_credential(credential: Arc<dyn TokenCredential>, scope: &'static str) -> Self {
+    /// Creates a provider around an arbitrary credential (used by [`TokenProvider::new`] and by
+    /// tests that inject a fake one).
+    pub fn from_credential(credential: Arc<dyn TokenCredential>) -> Self {
         Self {
             credential,
-            scope,
             cached: RwLock::new(None),
         }
     }
 
-    /// Returns a valid bearer token string, fetching and caching a new token if needed.
+    /// Returns a valid bearer token, fetching and caching a new one if needed.
     pub async fn get_token(&self) -> Result<AccessToken> {
         // Fast path: shared lock, no credential call.
         if let Some(token) = self.cached.read().await.as_ref()
@@ -88,7 +85,7 @@ impl TokenProvider {
 
         let fresh = self
             .credential
-            .get_token(&[self.scope], None)
+            .get_token(&[ARM_SCOPE], None)
             .await
             .map_err(AppError::Auth)?;
         *guard = Some(fresh.clone());
@@ -145,7 +142,7 @@ mod tests {
     #[tokio::test]
     async fn caches_valid_token_across_calls() {
         let cred = CountingCredential::new(Duration::from_secs(3600));
-        let provider = TokenProvider::from_credential(cred.clone(), ARM_SCOPE);
+        let provider = TokenProvider::from_credential(cred.clone());
 
         let first = provider.get_token().await.unwrap();
         let second = provider.get_token().await.unwrap();
@@ -158,7 +155,7 @@ mod tests {
     #[tokio::test]
     async fn refreshes_token_within_expiry_margin() {
         let cred = CountingCredential::new(Duration::from_secs(60));
-        let provider = TokenProvider::from_credential(cred.clone(), ARM_SCOPE);
+        let provider = TokenProvider::from_credential(cred.clone());
 
         let first = provider.get_token().await.unwrap();
         let second = provider.get_token().await.unwrap();
