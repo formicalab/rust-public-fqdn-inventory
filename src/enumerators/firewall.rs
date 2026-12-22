@@ -5,7 +5,8 @@
 //!    AKS `authorizedIPRanges`, Container Apps `ipSecurityRestrictions`, Kusto `allowedIpRangeList`,
 //!    IoT Hub `ipFilterRules`, Event Grid `inboundIpRules`, and VNet Subnet / NIC NSGs.
 //! 2. **ARM child subresources** (not indexed by ARG): App Service / Slot `config/web`, SQL/Synapse/
-//!    PostgreSQL/MySQL/Redis `firewallRules`, and Service Bus/Event Hubs/Relay `networkRuleSets/default`.
+//!    PostgreSQL/MySQL/Redis/MongoDB vCore `firewallRules`, and Service Bus/Event Hubs/Relay
+//!    `networkRuleSets/default`.
 //!
 //! This module evaluates both layers concurrently so any resource whose network policy restricts
 //! access to Private Endpoints, VNets, Service Tags (e.g. `AzureFrontDoor.Backend`), or narrow IP
@@ -15,8 +16,8 @@
 //!
 //! - **NSG evaluation** ([`NsgIndex`], [`NsgRule`], [`nsg_rules_allow_internet_inbound`]): decides
 //!   whether a Network Security Group lets *arbitrary internet sources* reach a resource. NSG
-//!   rules are loaded once (inbound only, pre-sorted by priority) so each evaluation is a cheap
-//!   linear walk with no allocation.
+//!   rules are loaded once (inbound only, pre-sorted by priority) so each evaluation is a single
+//!   linear walk.
 //! - **ARM firewall checks** ([`check_arm_firewalls`]): one bounded-concurrency ARM `GET` per PaaS
 //!   resource whose firewall lives in a child resource that ARG does not index.
 //! - **Inline ARG predicates** (`*_allows_internet`): pure functions over the `properties` JSON that
@@ -35,9 +36,10 @@ use serde_json::Value;
 use tokio::task::JoinSet;
 
 use crate::azure::{ArmClient, resource_graph};
-use crate::enumerators::EnumerationContext;
+use crate::enumerators::{EnumerationContext, array_at, flag, properties_of, str_at};
 use crate::error::Result;
 use crate::model::{format_proto_port, normalize_resource_id};
+use crate::pool::run_bounded;
 
 /// ARG query extracting every VNet subnet that has an NSG attached.
 ///
@@ -67,19 +69,6 @@ const ARG_ID_FILTER_CONCURRENCY: usize = 4;
 /// resource up front on very large tenants.
 const MAX_PENDING_ARM_FIREWALL_TASKS: usize = 1024;
 
-// ARM API versions for the child firewall / network-rule resources queried below.
-const WEB_CONFIG_API_VERSION: &str = "2023-12-01";
-const SQL_FIREWALL_API_VERSION: &str = "2021-11-01";
-const SYNAPSE_FIREWALL_API_VERSION: &str = "2021-06-01";
-const PG_FLEX_FIREWALL_API_VERSION: &str = "2022-12-01";
-const PG_SINGLE_FIREWALL_API_VERSION: &str = "2017-12-01";
-const MYSQL_FLEX_FIREWALL_API_VERSION: &str = "2023-06-30";
-const MYSQL_SINGLE_FIREWALL_API_VERSION: &str = "2017-12-01";
-const REDIS_FIREWALL_API_VERSION: &str = "2023-08-01";
-const EVENTHUB_NETRULES_API_VERSION: &str = "2024-01-01";
-const SERVICEBUS_NETRULES_API_VERSION: &str = "2022-10-01-preview";
-const RELAY_NETRULES_API_VERSION: &str = "2021-11-01";
-
 /// Outcome of checking whether a resource's firewall allows unrestricted internet access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirewallDecision {
@@ -89,6 +78,13 @@ pub enum FirewallDecision {
     Blocked,
     /// Could not read firewall config (e.g. 403 RBAC); resource is kept conservatively.
     Unverified,
+}
+
+impl FirewallDecision {
+    /// `Allowed` when `open`, otherwise `Blocked`; for policies that could be read.
+    fn allowed_if(open: bool) -> Self {
+        if open { Self::Allowed } else { Self::Blocked }
+    }
 }
 
 /// One row of [`VNET_SUBNETS_KQL`]: a subnet and the NSG attached to it.
@@ -201,24 +197,11 @@ impl NsgIndex {
         };
 
         let mut ports = Vec::new();
-        for rule in rules {
-            if !rule_matches_internet_source(rule) {
-                continue;
-            }
-            if rule.access.eq_ignore_ascii_case("Deny") && is_catch_all_destination(rule) {
-                break;
-            }
+        for rule in rules.iter().filter(|r| rule_matches_internet_source(r)) {
             if rule.access.eq_ignore_ascii_case("Allow") {
-                if let Some(p) = rule.destination_port_range.as_deref()
-                    && !p.trim().is_empty()
-                {
-                    ports.push(format_proto_port(&rule.protocol, p));
-                }
-                for p in &rule.destination_port_ranges {
-                    if !p.trim().is_empty() {
-                        ports.push(format_proto_port(&rule.protocol, p));
-                    }
-                }
+                ports.extend(destination_ports(rule).map(|p| format_proto_port(&rule.protocol, p)));
+            } else if rule.access.eq_ignore_ascii_case("Deny") && is_catch_all_destination(rule) {
+                break;
             }
         }
         ports
@@ -247,16 +230,7 @@ pub async fn query_resources_by_ids(
         while tasks.len() < ARG_ID_FILTER_CONCURRENCY
             && let Some(chunk) = chunks.next()
         {
-            // KQL string literals escape a single quote by doubling it.
-            let mut quoted = String::with_capacity(chunk.iter().map(|id| id.len() + 4).sum());
-            for (i, id) in chunk.iter().enumerate() {
-                if i > 0 {
-                    quoted.push_str(", ");
-                }
-                quoted.push('\'');
-                quoted.push_str(&id.replace('\'', "''"));
-                quoted.push('\'');
-            }
+            let quoted = resource_graph::quoted_list(chunk);
             let kql = format!(
                 "resources | where type =~ '{resource_type}' and id in~ ({quoted}) | project {projection}"
             );
@@ -311,7 +285,7 @@ pub async fn fetch_subnet_nsg_map(ctx: &EnumerationContext) -> Result<HashMap<St
     Ok(map)
 }
 
-/// Fetches ONLY the specific NSGs attached to public VM NICs and public App Gateway subnets.
+/// Fetches only the NSGs that some public endpoint depends on (NIC, subnet, App Gateway, APIM).
 ///
 /// `subnet_to_nsg` is moved into the returned [`NsgIndex`]; `needed_nsg_ids` lists the NSGs whose
 /// rules must be loaded (loading every NSG in a large tenant would be wasteful). Each loaded
@@ -322,15 +296,6 @@ pub async fn fetch_nsg_index(
     subnet_to_nsg: HashMap<String, String>,
     needed_nsg_ids: &HashSet<String>,
 ) -> Result<NsgIndex> {
-    let mut index = NsgIndex {
-        subnet_to_nsg,
-        nsg_rules: HashMap::new(),
-    };
-
-    if needed_nsg_ids.is_empty() {
-        return Ok(index);
-    }
-
     let mut ids: Vec<String> = needed_nsg_ids.iter().cloned().collect();
     ids.sort_unstable();
     let rows = query_resources_by_ids(
@@ -342,29 +307,25 @@ pub async fn fetch_nsg_index(
     )
     .await?;
 
-    index.nsg_rules.reserve(rows.len());
+    let mut nsg_rules = HashMap::with_capacity(rows.len());
     for val in rows {
-        let Some(id) = val.get("id").and_then(Value::as_str) else {
+        let Some(id) = str_at(&val, "/id") else {
             continue;
         };
-        let mut rules = Vec::new();
-        if let Some(arr) = val.get("securityRules").and_then(Value::as_array) {
-            for item in arr {
-                // ARG nests rule settings under `properties`; tolerate a flattened shape too.
-                let props = item.get("properties").unwrap_or(item);
-                if let Ok(rule) = NsgRule::deserialize(props)
-                    && rule.direction.eq_ignore_ascii_case("Inbound")
-                {
-                    rules.push(rule);
-                }
-            }
-        }
-        // Stable sort: rules sharing a priority keep their ARM order, exactly as a per-call sort would.
+        let mut rules: Vec<NsgRule> = array_at(&val, "/securityRules")
+            .iter()
+            .filter_map(|item| NsgRule::deserialize(properties_of(item)).ok())
+            .filter(|rule| rule.direction.eq_ignore_ascii_case("Inbound"))
+            .collect();
+        // Stable sort: rules sharing a priority keep their ARM order.
         rules.sort_by_key(|r| r.priority);
-        index.nsg_rules.insert(normalize_resource_id(id), rules);
+        nsg_rules.insert(normalize_resource_id(id), rules);
     }
 
-    Ok(index)
+    Ok(NsgIndex {
+        subnet_to_nsg,
+        nsg_rules,
+    })
 }
 
 /// Evaluates Azure NSG custom inbound rules and reports whether arbitrary internet sources can
@@ -433,76 +394,61 @@ fn rule_destination_matches_asg(rule: &NsgRule, member_asgs: &HashSet<String>) -
         .any(|id| member_asgs.contains(&normalize_resource_id(id)))
 }
 
+/// The non-blank, trimmed destination ports / ranges of a rule (singular and plural members).
+fn destination_ports(rule: &NsgRule) -> impl Iterator<Item = &str> {
+    rule.destination_port_range
+        .iter()
+        .chain(&rule.destination_port_ranges)
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+}
+
+/// The non-blank, trimmed destination address prefixes of a rule (singular and plural members).
+fn destination_prefixes(rule: &NsgRule) -> impl Iterator<Item = &str> {
+    rule.destination_address_prefix
+        .iter()
+        .chain(&rule.destination_address_prefixes)
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+}
+
 /// `true` when the rule targets Application Security Groups only (no destination address prefix).
 fn is_asg_only_destination(rule: &NsgRule) -> bool {
-    let has_prefix = rule
-        .destination_address_prefix
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty())
-        || rule
-            .destination_address_prefixes
-            .iter()
-            .any(|p| !p.trim().is_empty());
-    !has_prefix && !rule.destination_application_security_groups.is_empty()
+    !rule.destination_application_security_groups.is_empty()
+        && destination_prefixes(rule).next().is_none()
 }
 
 /// `true` when any source prefix of the rule represents "any internet client".
 fn rule_matches_internet_source(rule: &NsgRule) -> bool {
-    if let Some(prefix) = rule.source_address_prefix.as_deref()
-        && is_any_internet_source(prefix)
-    {
-        return true;
-    }
-    rule.source_address_prefixes
+    rule.source_address_prefix
         .iter()
+        .chain(&rule.source_address_prefixes)
         .any(|p| is_any_internet_source(p))
 }
 
 /// `true` for `*`, the `Internet` service tag, `0.0.0.0/0` and `::/0`.
 fn is_any_internet_source(prefix: &str) -> bool {
     let p = prefix.trim();
-    p == "*" || p.eq_ignore_ascii_case("Internet") || p == "0.0.0.0/0" || p == "::/0"
+    p == "*" || p.eq_ignore_ascii_case("Internet") || is_all_addresses(p)
+}
+
+/// `true` for the IPv4 and IPv6 CIDRs that cover every address.
+fn is_all_addresses(range: &str) -> bool {
+    range == "0.0.0.0/0" || range == "::/0"
 }
 
 /// `true` when the rule's destination ports are exclusively Application Gateway v2's mandatory
 /// infrastructure range `65200-65535` (and it names at least one port).
 fn is_only_appgw_management_port(rule: &NsgRule) -> bool {
-    let ports = rule
-        .destination_port_range
-        .iter()
-        .chain(&rule.destination_port_ranges)
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty());
-    let mut any = false;
-    for p in ports {
-        if p != "65200-65535" {
-            return false;
-        }
-        any = true;
-    }
-    any
+    let mut ports = destination_ports(rule).peekable();
+    ports.peek().is_some() && ports.all(|p| p == "65200-65535")
 }
 
 /// `true` when the rule covers *every* destination: all ports (`*` / `0-65535`) and all addresses
 /// (`*` / `0.0.0.0/0`). Only such a rule can shadow every later (lower-priority) `Allow`.
 fn is_catch_all_destination(rule: &NsgRule) -> bool {
-    let all_ports = rule
-        .destination_port_range
-        .as_deref()
-        .is_some_and(|p| p.trim() == "*" || p.trim() == "0-65535")
-        || rule
-            .destination_port_ranges
-            .iter()
-            .any(|p| p.trim() == "*" || p.trim() == "0-65535");
-    let all_addrs = rule
-        .destination_address_prefix
-        .as_deref()
-        .is_some_and(|a| a.trim() == "*" || a.trim() == "0.0.0.0/0")
-        || rule
-            .destination_address_prefixes
-            .iter()
-            .any(|a| a.trim() == "*" || a.trim() == "0.0.0.0/0");
-    all_ports && all_addrs
+    destination_ports(rule).any(|p| p == "*" || p == "0-65535")
+        && destination_prefixes(rule).any(|a| a == "*" || a == "0.0.0.0/0")
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +458,7 @@ fn is_catch_all_destination(rule: &NsgRule) -> bool {
 /// Response envelope of `GET {site}/config/web`; only the access-restriction fields are read.
 #[derive(Debug, Deserialize)]
 struct WebConfigResponse {
+    /// The site configuration bag.
     #[serde(default)]
     properties: WebConfigProperties,
 }
@@ -606,11 +553,7 @@ fn evaluate_web_config(props: &WebConfigProperties) -> FirewallDecision {
         let action = rule.action.as_deref().unwrap_or("Allow");
 
         if is_any_ip && !has_vnet && !has_headers && !is_service_tag {
-            return if action.eq_ignore_ascii_case("Deny") {
-                FirewallDecision::Blocked
-            } else {
-                FirewallDecision::Allowed
-            };
+            return FirewallDecision::allowed_if(!action.eq_ignore_ascii_case("Deny"));
         }
 
         if action.eq_ignore_ascii_case("Allow") && (has_vnet || is_service_tag || !ip.is_empty()) {
@@ -618,45 +561,37 @@ fn evaluate_web_config(props: &WebConfigProperties) -> FirewallDecision {
         }
     }
 
-    if let Some(def) = props.ip_security_restrictions_default_action.as_deref() {
-        return if def.eq_ignore_ascii_case("Deny") {
-            FirewallDecision::Blocked
-        } else {
-            FirewallDecision::Allowed
-        };
-    }
-
-    if has_specific_allow_rule {
-        FirewallDecision::Blocked
-    } else {
-        FirewallDecision::Allowed
-    }
+    let denies_unmatched = props
+        .ip_security_restrictions_default_action
+        .as_deref()
+        .map_or(has_specific_allow_rule, |d| d.eq_ignore_ascii_case("Deny"));
+    FirewallDecision::allowed_if(!denies_unmatched)
 }
 
 // ---------------------------------------------------------------------------
 // Database & Redis firewall rules + Service Bus / Event Hub network rule sets
 // ---------------------------------------------------------------------------
 
-/// One item of a `.../firewallRules` list response (SQL, Synapse, PostgreSQL, MySQL, Redis).
+/// One item of a `.../firewallRules` list response (SQL, Synapse, PostgreSQL, MySQL, Redis,
+/// MongoDB vCore).
 #[derive(Debug, Deserialize)]
 struct FirewallRuleItem {
+    /// The rule's IP range.
     #[serde(default)]
     properties: FirewallRuleProperties,
 }
 
 /// IP range of a database / Redis firewall rule. Resource providers disagree on the member
-/// names, so both `startIpAddress`/`endIpAddress` and `startIP`/`endIP` are accepted.
+/// names: databases send `startIpAddress`/`endIpAddress`, Redis sends `startIP`/`endIP`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FirewallRuleProperties {
-    #[serde(default)]
+    /// First address of the range.
+    #[serde(default, alias = "startIP")]
     start_ip_address: String,
-    #[serde(default)]
+    /// Last address of the range (inclusive).
+    #[serde(default, alias = "endIP")]
     end_ip_address: String,
-    #[serde(default, rename = "startIP")]
-    start_ip: String,
-    #[serde(default, rename = "endIP")]
-    end_ip: String,
 }
 
 impl FirewallRuleProperties {
@@ -665,23 +600,14 @@ impl FirewallRuleProperties {
     /// Note that the "Allow Azure services" rule is `0.0.0.0` - `0.0.0.0`, which is deliberately
     /// *not* treated as open to the internet.
     fn is_allow_all_internet(&self) -> bool {
-        let start = if !self.start_ip_address.is_empty() {
-            self.start_ip_address.trim()
-        } else {
-            self.start_ip.trim()
-        };
-        let end = if !self.end_ip_address.is_empty() {
-            self.end_ip_address.trim()
-        } else {
-            self.end_ip.trim()
-        };
-        start == "0.0.0.0" && end == "255.255.255.255"
+        self.start_ip_address.trim() == "0.0.0.0" && self.end_ip_address.trim() == "255.255.255.255"
     }
 }
 
 /// Response of `GET {namespace}/networkRuleSets/default` (Event Hubs, Service Bus, Relay).
 #[derive(Debug, Deserialize)]
 struct MessagingNetRuleSetResponse {
+    /// The rule set itself.
     #[serde(default)]
     properties: MessagingNetRuleSetProperties,
 }
@@ -724,42 +650,94 @@ fn evaluate_messaging_net_rules(props: &MessagingNetRuleSetProperties) -> Firewa
     }) {
         return FirewallDecision::Blocked;
     }
-    if props
+    let default_deny = props
         .default_action
         .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("Deny"))
-    {
-        let allows_all = props.ip_rules.iter().any(|r| {
-            let mask = r.ip_mask.trim();
-            let is_allow = r
-                .action
+        .is_some_and(|v| v.eq_ignore_ascii_case("Deny"));
+    let allows_all = || {
+        props.ip_rules.iter().any(|r| {
+            r.action
                 .as_deref()
-                .is_none_or(|a| a.eq_ignore_ascii_case("Allow"));
-            is_allow && (mask == "0.0.0.0/0" || mask == "::/0")
-        });
-        return if allows_all {
-            FirewallDecision::Allowed
-        } else {
-            FirewallDecision::Blocked
-        };
-    }
-    FirewallDecision::Allowed
+                .is_none_or(|a| a.eq_ignore_ascii_case("Allow"))
+                && is_all_addresses(r.ip_mask.trim())
+        })
+    };
+    FirewallDecision::allowed_if(!default_deny || allows_all())
+}
+
+/// The child resource that holds a PaaS resource's firewall, with the ARM API version to read it.
+#[derive(Debug, Clone, Copy)]
+enum ArmFirewallKind {
+    /// App Service site / slot `config/web` access restrictions.
+    WebConfig,
+    /// `firewallRules` collection of database and Redis servers.
+    FirewallRules {
+        /// ARM API version.
+        api_version: &'static str,
+        /// `true` when a server without any rule accepts every client (Redis); databases deny.
+        open_without_rules: bool,
+    },
+    /// `networkRuleSets/default` of messaging namespaces.
+    NetworkRuleSet {
+        /// ARM API version.
+        api_version: &'static str,
+    },
 }
 
 /// Resource descriptor for concurrent ARM-level PaaS firewall checks.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArmFirewallTarget {
     /// ARM ID of the resource whose child firewall resource is read.
-    pub resource_id: String,
-    /// ARM resource type (case-insensitive) selecting which child resource and API version to use.
-    pub resource_type: String,
+    resource_id: String,
+    /// Which child resource to read.
+    kind: ArmFirewallKind,
+}
+
+impl ArmFirewallTarget {
+    /// Describes the check for `resource_id`, or `None` when resources of `resource_type`
+    /// (any casing) keep no firewall in a child resource.
+    pub fn new(resource_id: &str, resource_type: &str) -> Option<Self> {
+        use ArmFirewallKind::{FirewallRules, NetworkRuleSet, WebConfig};
+        let database = |api_version| FirewallRules {
+            api_version,
+            open_without_rules: false,
+        };
+        let kind = match resource_type.to_ascii_lowercase().as_str() {
+            "microsoft.web/sites" | "microsoft.web/sites/slots" => WebConfig,
+            "microsoft.sql/servers" => database("2021-11-01"),
+            "microsoft.synapse/workspaces" => database("2021-06-01"),
+            "microsoft.dbforpostgresql/flexibleservers" => database("2022-12-01"),
+            "microsoft.dbforpostgresql/servers" => database("2017-12-01"),
+            "microsoft.dbformysql/flexibleservers" => database("2023-06-30"),
+            "microsoft.dbformysql/servers" => database("2017-12-01"),
+            // MongoDB vCore clusters admit public clients only through firewall rules.
+            "microsoft.documentdb/mongoclusters" => database("2024-07-01"),
+            "microsoft.cache/redis" => FirewallRules {
+                api_version: "2023-08-01",
+                open_without_rules: true,
+            },
+            "microsoft.eventhub/namespaces" => NetworkRuleSet {
+                api_version: "2024-01-01",
+            },
+            "microsoft.servicebus/namespaces" => NetworkRuleSet {
+                api_version: "2022-10-01-preview",
+            },
+            "microsoft.relay/namespaces" => NetworkRuleSet {
+                api_version: "2021-11-01",
+            },
+            _ => return None,
+        };
+        Some(Self {
+            resource_id: resource_id.to_owned(),
+            kind,
+        })
+    }
 }
 
 /// Checks ARM firewall / access restriction configurations concurrently for all PaaS resources
 /// whose firewall rules are child ARM resources not indexed in Azure Resource Graph.
 ///
-/// Returns a map keyed by the *normalized* resource ID. Resources whose type has no known
-/// firewall child resource are reported as `Allowed`; read failures are `Unverified`.
+/// Returns a map keyed by the *normalized* resource ID; read failures are `Unverified`.
 /// Duplicate targets (same normalized ID) are queried only once. Tasks are spawned lazily so at
 /// most [`MAX_PENDING_ARM_FIREWALL_TASKS`] exist at a time; the [`ArmClient`] itself bounds how
 /// many of them hit the network concurrently.
@@ -773,149 +751,82 @@ pub async fn check_arm_firewalls(
     }
 
     let started = Instant::now();
-    let mut tasks = JoinSet::new();
-    let mut pending = targets.into_iter();
-    let mut queued_ids: HashSet<String> = HashSet::with_capacity(pending.len());
-    let mut blocked = 0usize;
-    let mut unverified = 0usize;
-
-    loop {
-        // Top the pool up to the bound, skipping targets already scheduled.
-        while tasks.len() < MAX_PENDING_ARM_FIREWALL_TASKS
-            && let Some(target) = pending.next()
-        {
-            let norm_id = normalize_resource_id(&target.resource_id);
-            if !queued_ids.insert(norm_id.clone()) {
-                continue;
-            }
+    let mut queued_ids = HashSet::with_capacity(targets.len());
+    let unique = targets.into_iter().filter_map(|target| {
+        let id = normalize_resource_id(&target.resource_id);
+        queued_ids.insert(id.clone()).then_some((id, target))
+    });
+    // A panicked worker simply yields no decision entry for that resource.
+    run_bounded(
+        unique,
+        MAX_PENDING_ARM_FIREWALL_TASKS,
+        |(id, target)| {
             let client = Arc::clone(&client);
-            tasks.spawn(async move {
-                let decision = check_one_arm_firewall(&client, &target).await;
-                (norm_id, decision)
-            });
-        }
-
-        let Some(joined) = tasks.join_next().await else {
-            break;
-        };
-        // A panicked worker simply yields no decision entry for that resource.
-        if let Ok((id, decision)) = joined {
-            match decision {
-                FirewallDecision::Blocked => blocked += 1,
-                FirewallDecision::Unverified => unverified += 1,
-                FirewallDecision::Allowed => {}
-            }
+            async move { (id, check_one_arm_firewall(&client, &target).await) }
+        },
+        |(id, decision)| {
             decisions.insert(id, decision);
-        }
-    }
+        },
+    )
+    .await;
 
     if client.is_verbose() {
+        let count = |wanted| decisions.values().filter(|d| **d == wanted).count();
         eprintln!(
-            "[firewall] Checked {} PaaS ARM firewall config(s) in {:.2}s ({blocked} blocked/restricted, {unverified} unverified)",
+            "[firewall] Checked {} PaaS ARM firewall config(s) in {:.2}s ({} blocked/restricted, {} unverified)",
             queued_ids.len(),
-            started.elapsed().as_secs_f64()
+            started.elapsed().as_secs_f64(),
+            count(FirewallDecision::Blocked),
+            count(FirewallDecision::Unverified)
         );
     }
 
     decisions
 }
 
-/// Reads and evaluates the firewall configuration of one resource, choosing the child resource
-/// and API version from its type:
-///
-/// - App Service sites/slots: `config/web` access restrictions ([`evaluate_web_config`]).
-/// - SQL / Synapse / PostgreSQL / MySQL: `firewallRules`; open only if an allow-all rule exists.
-/// - Redis: `firewallRules`; open when there are no rules (Redis allows everyone then) or an
-///   allow-all rule exists.
-/// - Event Hubs / Service Bus / Relay: `networkRuleSets/default` ([`evaluate_messaging_net_rules`]).
-/// - Anything else: `Allowed` (no ARM-level firewall known).
+/// Reads and evaluates the firewall child resource of one target; any read error is `Unverified`.
 async fn check_one_arm_firewall(
     client: &ArmClient,
     target: &ArmFirewallTarget,
 ) -> FirewallDecision {
-    let rtype = target.resource_type.to_ascii_lowercase();
-    match rtype.as_str() {
-        "microsoft.web/sites" | "microsoft.web/sites/slots" => {
-            let path = format!(
-                "{}/config/web?api-version={WEB_CONFIG_API_VERSION}",
-                target.resource_id
-            );
-            match client.get_json::<WebConfigResponse>(&path).await {
-                Ok(resp) => evaluate_web_config(&resp.properties),
-                Err(_) => FirewallDecision::Unverified,
-            }
+    let id = &target.resource_id;
+    match target.kind {
+        ArmFirewallKind::WebConfig => {
+            let path = format!("{id}/config/web?api-version=2023-12-01");
+            client
+                .get_json::<WebConfigResponse>(&path)
+                .await
+                .map_or(FirewallDecision::Unverified, |resp| {
+                    evaluate_web_config(&resp.properties)
+                })
         }
-        "microsoft.sql/servers"
-        | "microsoft.synapse/workspaces"
-        | "microsoft.dbforpostgresql/flexibleservers"
-        | "microsoft.dbforpostgresql/servers"
-        | "microsoft.dbformysql/flexibleservers"
-        | "microsoft.dbformysql/servers" => {
-            let api_ver = match rtype.as_str() {
-                "microsoft.sql/servers" => SQL_FIREWALL_API_VERSION,
-                "microsoft.synapse/workspaces" => SYNAPSE_FIREWALL_API_VERSION,
-                "microsoft.dbforpostgresql/flexibleservers" => PG_FLEX_FIREWALL_API_VERSION,
-                "microsoft.dbforpostgresql/servers" => PG_SINGLE_FIREWALL_API_VERSION,
-                "microsoft.dbformysql/flexibleservers" => MYSQL_FLEX_FIREWALL_API_VERSION,
-                _ => MYSQL_SINGLE_FIREWALL_API_VERSION,
-            };
-            let path = format!("{}/firewallRules?api-version={api_ver}", target.resource_id);
-            match client.get_all_pages::<FirewallRuleItem>(&path).await {
-                Ok(rules) => {
-                    // A server with no rules at all denies public clients, so only an explicit
-                    // 0.0.0.0-255.255.255.255 range counts as open to the internet.
-                    if rules.iter().any(|r| r.properties.is_allow_all_internet()) {
-                        FirewallDecision::Allowed
-                    } else {
-                        FirewallDecision::Blocked
-                    }
-                }
-                Err(_) => FirewallDecision::Unverified,
-            }
+        ArmFirewallKind::FirewallRules {
+            api_version,
+            open_without_rules,
+        } => {
+            let path = format!("{id}/firewallRules?api-version={api_version}");
+            client
+                .get_all_pages::<FirewallRuleItem>(&path)
+                .await
+                .map_or(FirewallDecision::Unverified, |rules| {
+                    FirewallDecision::allowed_if(
+                        (open_without_rules && rules.is_empty())
+                            || rules.iter().any(|r| r.properties.is_allow_all_internet()),
+                    )
+                })
         }
-        "microsoft.cache/redis" => {
-            let path = format!(
-                "{}/firewallRules?api-version={REDIS_FIREWALL_API_VERSION}",
-                target.resource_id
-            );
-            match client.get_all_pages::<FirewallRuleItem>(&path).await {
-                Ok(rules) => {
-                    // Redis with no firewall rules allows all public connections; once any rule
-                    // is configured, only listed ranges are permitted.
-                    if rules.is_empty()
-                        || rules.iter().any(|r| r.properties.is_allow_all_internet())
-                    {
-                        FirewallDecision::Allowed
-                    } else {
-                        FirewallDecision::Blocked
-                    }
-                }
-                Err(_) => FirewallDecision::Unverified,
-            }
-        }
-        "microsoft.eventhub/namespaces"
-        | "microsoft.servicebus/namespaces"
-        | "microsoft.relay/namespaces" => {
-            let api_ver = match rtype.as_str() {
-                "microsoft.eventhub/namespaces" => EVENTHUB_NETRULES_API_VERSION,
-                "microsoft.servicebus/namespaces" => SERVICEBUS_NETRULES_API_VERSION,
-                _ => RELAY_NETRULES_API_VERSION,
-            };
-            let path = format!(
-                "{}/networkRuleSets/default?api-version={api_ver}",
-                target.resource_id
-            );
+        ArmFirewallKind::NetworkRuleSet { api_version } => {
+            let path = format!("{id}/networkRuleSets/default?api-version={api_version}");
             match client
                 .get_json_optional::<MessagingNetRuleSetResponse>(&path)
                 .await
             {
                 Ok(Some(resp)) => evaluate_messaging_net_rules(&resp.properties),
-                // 400/404 on Basic/Standard namespaces that do not support network rule sets -> open.
+                // 400/404 on namespaces that do not support network rule sets -> open.
                 Ok(None) => FirewallDecision::Allowed,
                 Err(_) => FirewallDecision::Unverified,
             }
         }
-        _ => FirewallDecision::Allowed,
     }
 }
 
@@ -923,47 +834,42 @@ async fn check_one_arm_firewall(
 // Inline ARG firewall predicates (zero extra ARM calls)
 // ---------------------------------------------------------------------------
 
+/// Trimmed string member `key` of a JSON rule; `""` when absent.
+fn member<'a>(rule: &'a Value, key: &str) -> &'a str {
+    rule.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+/// Allow-list semantics shared by several services: no list (or an empty one) leaves the service
+/// open; otherwise some entry must satisfy `opens_to_all`.
+fn allow_list_is_open(props: &Value, pointer: &str, opens_to_all: impl Fn(&Value) -> bool) -> bool {
+    let entries = array_at(props, pointer);
+    entries.is_empty() || entries.iter().any(opens_to_all)
+}
+
+/// `true` when a plain CIDR string entry covers every address.
+fn is_open_range(entry: &Value) -> bool {
+    entry
+        .as_str()
+        .is_some_and(|range| is_all_addresses(range.trim()))
+}
+
 /// Evaluates Cosmos DB inline VNet and IP firewall filters.
 ///
 /// Reachable unless a VNet filter is enabled, or `ipRules` is non-empty without a `0.0.0.0/0` entry.
 pub fn cosmos_allows_internet(props: &Value) -> bool {
-    if props
-        .get("isVirtualNetworkFilterEnabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    if let Some(ip_rules) = props.get("ipRules").and_then(Value::as_array)
-        && !ip_rules.is_empty()
-    {
-        return ip_rules.iter().any(|r| {
-            r.get("ipAddressOrRange")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|v| v == "0.0.0.0/0")
-        });
-    }
-    true
+    !flag(props, "/isVirtualNetworkFilterEnabled")
+        && allow_list_is_open(props, "/ipRules", |r| {
+            member(r, "ipAddressOrRange") == "0.0.0.0/0"
+        })
 }
 
 /// Evaluates Azure AI Search inline `networkRuleSet.ipRules`.
 ///
 /// Reachable unless `ipRules` is non-empty without a `0.0.0.0/0` entry.
 pub fn search_allows_internet(props: &Value) -> bool {
-    if let Some(ip_rules) = props
-        .pointer("/networkRuleSet/ipRules")
-        .and_then(Value::as_array)
-        && !ip_rules.is_empty()
-    {
-        return ip_rules.iter().any(|r| {
-            r.get("value")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|v| v == "0.0.0.0/0")
-        });
-    }
-    true
+    allow_list_is_open(props, "/networkRuleSet/ipRules", |r| {
+        member(r, "value") == "0.0.0.0/0"
+    })
 }
 
 /// Evaluates AKS API server exposure (private cluster flag and `authorizedIPRanges`).
@@ -971,25 +877,12 @@ pub fn search_allows_internet(props: &Value) -> bool {
 /// Private clusters are never reachable; a non-empty `authorizedIPRanges` list restricts access
 /// unless it contains `0.0.0.0/0` or `::/0`.
 pub fn aks_allows_internet(props: &Value) -> bool {
-    if props
-        .pointer("/apiServerAccessProfile/enablePrivateCluster")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    if let Some(ranges) = props
-        .pointer("/apiServerAccessProfile/authorizedIPRanges")
-        .and_then(Value::as_array)
-        && !ranges.is_empty()
-    {
-        return ranges
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .any(|v| v == "0.0.0.0/0" || v == "::/0");
-    }
-    true
+    !flag(props, "/apiServerAccessProfile/enablePrivateCluster")
+        && allow_list_is_open(
+            props,
+            "/apiServerAccessProfile/authorizedIPRanges",
+            is_open_range,
+        )
 }
 
 /// Evaluates Container App ingress exposure (external flag, internal managed environment, IP rules).
@@ -998,85 +891,45 @@ pub fn aks_allows_internet(props: &Value) -> bool {
 /// the app is blocked when a `Deny` covers all addresses, or when there are `Allow` rules but none
 /// covers all addresses.
 pub fn container_app_allows_internet(props: &Value, internal_env_ids: &HashSet<String>) -> bool {
-    let external = props
-        .pointer("/configuration/ingress/external")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !external {
+    let in_internal_env = ["/managedEnvironmentId", "/environmentId"]
+        .iter()
+        .filter_map(|pointer| str_at(props, pointer))
+        .any(|env_id| internal_env_ids.contains(&normalize_resource_id(env_id)));
+    if !flag(props, "/configuration/ingress/external") || in_internal_env {
         return false;
     }
 
-    for key in ["managedEnvironmentId", "environmentId"] {
-        if let Some(env_id) = props.get(key).and_then(Value::as_str)
-            && internal_env_ids.contains(&normalize_resource_id(env_id))
-        {
-            return false;
-        }
-    }
-
-    if let Some(rules) = props
-        .pointer("/configuration/ingress/ipSecurityRestrictions")
-        .and_then(Value::as_array)
-        && !rules.is_empty()
-    {
-        let mut has_allow = false;
-        let mut allows_all = false;
-        let mut denies_all = false;
-        for r in rules {
-            let action = r.get("action").and_then(Value::as_str).unwrap_or("Allow");
-            let range = r
-                .get("ipAddressRange")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            let is_all = range == "0.0.0.0/0" || range == "::/0";
-            if action.eq_ignore_ascii_case("Allow") {
-                has_allow = true;
-                if is_all {
-                    allows_all = true;
-                }
-            } else if action.eq_ignore_ascii_case("Deny") && is_all {
-                denies_all = true;
-            }
-        }
-        if denies_all || (has_allow && !allows_all) {
-            return false;
-        }
-    }
-
-    true
+    let rules = array_at(props, "/configuration/ingress/ipSecurityRestrictions");
+    let is_action = |rule: &Value, wanted: &str| {
+        str_at(rule, "/action")
+            .unwrap_or("Allow")
+            .eq_ignore_ascii_case(wanted)
+    };
+    let covers_all = |action: &str| {
+        rules
+            .iter()
+            .any(|r| is_action(r, action) && is_all_addresses(member(r, "ipAddressRange")))
+    };
+    !covers_all("Deny") && (covers_all("Allow") || !rules.iter().any(|r| is_action(r, "Allow")))
 }
 
 /// Evaluates Event Grid Topic/Domain/Namespace inline `inboundIpRules`.
 ///
 /// Reachable unless the rule list is non-empty and lacks an `Allow` of `0.0.0.0/0` / `::/0`.
 pub fn event_grid_allows_internet(props: &Value) -> bool {
-    if let Some(rules) = props.get("inboundIpRules").and_then(Value::as_array)
-        && !rules.is_empty()
-    {
-        return rules.iter().any(|r| {
-            let action = r.get("action").and_then(Value::as_str).unwrap_or("Allow");
-            let mask = r.get("ipMask").and_then(Value::as_str).unwrap_or("").trim();
-            action.eq_ignore_ascii_case("Allow") && (mask == "0.0.0.0/0" || mask == "::/0")
-        });
-    }
-    true
+    allow_list_is_open(props, "/inboundIpRules", |r| {
+        str_at(r, "/action")
+            .unwrap_or("Allow")
+            .eq_ignore_ascii_case("Allow")
+            && is_all_addresses(member(r, "ipMask"))
+    })
 }
 
 /// Evaluates Azure Data Explorer (Kusto) inline `allowedIpRangeList`.
 ///
 /// Reachable unless the list is non-empty and lacks `0.0.0.0/0` / `::/0`.
 pub fn kusto_allows_internet(props: &Value) -> bool {
-    if let Some(ranges) = props.get("allowedIpRangeList").and_then(Value::as_array)
-        && !ranges.is_empty()
-    {
-        return ranges
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .any(|v| v == "0.0.0.0/0" || v == "::/0");
-    }
-    true
+    allow_list_is_open(props, "/allowedIpRangeList", is_open_range)
 }
 
 /// Evaluates IoT Hub inline `networkRuleSets` and legacy `ipFilterRules`.
@@ -1085,51 +938,26 @@ pub fn kusto_allows_internet(props: &Value) -> bool {
 /// `0.0.0.0/0` / `::/0` allow. Otherwise the legacy filter applies: when it has `Accept` rules
 /// but none accepts all addresses, the hub is restricted.
 pub fn iothub_allows_internet(props: &Value) -> bool {
-    if props
-        .pointer("/networkRuleSets/defaultAction")
-        .and_then(Value::as_str)
+    let is_all = |rule: &Value| is_all_addresses(member(rule, "ipMask"));
+    if str_at(props, "/networkRuleSets/defaultAction")
         .is_some_and(|v| v.eq_ignore_ascii_case("Deny"))
     {
-        let allows_all = props
-            .pointer("/networkRuleSets/ipRules")
-            .and_then(Value::as_array)
-            .is_some_and(|rules| {
-                rules.iter().any(|r| {
-                    let mask = r.get("ipMask").and_then(Value::as_str).unwrap_or("").trim();
-                    mask == "0.0.0.0/0" || mask == "::/0"
-                })
-            });
-        return allows_all;
+        return array_at(props, "/networkRuleSets/ipRules")
+            .iter()
+            .any(is_all);
     }
 
-    if let Some(rules) = props.get("ipFilterRules").and_then(Value::as_array)
-        && !rules.is_empty()
-    {
-        let has_accept = rules.iter().any(|r| {
-            r.get("action")
-                .and_then(Value::as_str)
-                .is_some_and(|a| a.eq_ignore_ascii_case("Accept"))
-        });
-        let accepts_all = rules.iter().any(|r| {
-            let act = r.get("action").and_then(Value::as_str).unwrap_or("");
-            let mask = r.get("ipMask").and_then(Value::as_str).unwrap_or("").trim();
-            act.eq_ignore_ascii_case("Accept") && (mask == "0.0.0.0/0" || mask == "::/0")
-        });
-        if has_accept && !accepts_all {
-            return false;
-        }
-    }
-
-    true
+    let accepts =
+        |rule: &Value| str_at(rule, "/action").is_some_and(|a| a.eq_ignore_ascii_case("Accept"));
+    let legacy = array_at(props, "/ipFilterRules");
+    !legacy.iter().any(accepts) || legacy.iter().any(|r| accepts(r) && is_all(r))
 }
 
 /// Evaluates Azure Batch `networkProfile.accountAccess.defaultAction`.
 ///
 /// Only an explicit `Deny` default action blocks internet access.
 pub fn batch_allows_internet(props: &Value) -> bool {
-    !props
-        .pointer("/networkProfile/accountAccess/defaultAction")
-        .and_then(Value::as_str)
+    !str_at(props, "/networkProfile/accountAccess/defaultAction")
         .is_some_and(|v| v.eq_ignore_ascii_case("Deny"))
 }
 
@@ -1139,85 +967,63 @@ mod tests {
 
     use super::*;
 
+    /// An inbound TCP `Allow` rule from `source` to `port`, built from the ARM JSON shape.
+    /// An empty `destination` targets the Application Security Group `/asg/fe` instead.
+    fn allow(priority: u32, source: &str, destination: &str, port: &str) -> NsgRule {
+        let asgs = if destination.is_empty() {
+            json!([{ "id": "/asg/fe" }])
+        } else {
+            json!([])
+        };
+        serde_json::from_value(json!({
+            "priority": priority,
+            "direction": "Inbound",
+            "access": "Allow",
+            "protocol": "Tcp",
+            "sourceAddressPrefix": source,
+            "destinationAddressPrefix": destination,
+            "destinationApplicationSecurityGroups": asgs,
+            "destinationPortRange": port,
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn nsg_blocks_when_only_specific_source_or_appgw_mgmt_allowed() {
-        let appgw_fd_only = vec![
-            NsgRule {
-                priority: 100,
-                direction: "Inbound".to_owned(),
-                access: "Allow".to_owned(),
-                protocol: "Tcp".to_owned(),
-                source_address_prefix: Some("GatewayManager".to_owned()),
-                source_address_prefixes: vec![],
-                destination_address_prefix: Some("*".to_owned()),
-                destination_address_prefixes: vec![],
-                destination_application_security_groups: vec![],
-                destination_port_range: Some("65200-65535".to_owned()),
-                destination_port_ranges: vec![],
-            },
-            NsgRule {
-                priority: 110,
-                direction: "Inbound".to_owned(),
-                access: "Allow".to_owned(),
-                protocol: "Tcp".to_owned(),
-                source_address_prefix: Some("AzureFrontDoor.Backend".to_owned()),
-                source_address_prefixes: vec![],
-                destination_address_prefix: Some("*".to_owned()),
-                destination_address_prefixes: vec![],
-                destination_application_security_groups: vec![],
-                destination_port_range: Some("443".to_owned()),
-                destination_port_ranges: vec![],
-            },
+        let mut rules = vec![
+            allow(100, "GatewayManager", "*", "65200-65535"),
+            allow(110, "AzureFrontDoor.Backend", "*", "443"),
             // ASG-only destination cannot match an Application Gateway.
-            NsgRule {
-                priority: 115,
-                direction: "Inbound".to_owned(),
-                access: "Allow".to_owned(),
-                protocol: "Tcp".to_owned(),
-                source_address_prefix: Some("*".to_owned()),
-                source_address_prefixes: vec![],
-                destination_address_prefix: None,
-                destination_address_prefixes: vec![],
-                destination_application_security_groups: vec![json!({ "id": "/asg/fe" })],
-                destination_port_range: Some("443".to_owned()),
-                destination_port_ranges: vec![],
-            },
+            allow(115, "*", "", "443"),
         ];
-        assert!(!nsg_rules_allow_internet_inbound(
-            &appgw_fd_only,
-            true,
-            None
-        ));
+        assert!(!nsg_rules_allow_internet_inbound(&rules, true, None));
         // For a NIC not in `/asg/fe`, the ASG-only rule must also not match.
         let empty_asgs = HashSet::new();
         assert!(!nsg_rules_allow_internet_inbound(
-            &appgw_fd_only,
+            &rules,
             false,
             Some(&empty_asgs)
         ));
-        let mut matching_asgs = HashSet::new();
-        matching_asgs.insert("/asg/fe".to_owned());
+        let matching_asgs = HashSet::from(["/asg/fe".to_owned()]);
         assert!(nsg_rules_allow_internet_inbound(
-            &appgw_fd_only,
+            &rules,
             false,
             Some(&matching_asgs)
         ));
 
-        let mut open_appgw = appgw_fd_only;
-        open_appgw.push(NsgRule {
-            priority: 120,
-            direction: "Inbound".to_owned(),
-            access: "Allow".to_owned(),
-            protocol: "Tcp".to_owned(),
-            source_address_prefix: Some("Internet".to_owned()),
-            source_address_prefixes: vec![],
-            destination_address_prefix: Some("*".to_owned()),
-            destination_address_prefixes: vec![],
-            destination_application_security_groups: vec![],
-            destination_port_range: Some("443".to_owned()),
-            destination_port_ranges: vec![],
-        });
-        assert!(nsg_rules_allow_internet_inbound(&open_appgw, true, None));
+        rules.push(allow(120, "Internet", "*", "443"));
+        assert!(nsg_rules_allow_internet_inbound(&rules, true, None));
+    }
+
+    #[test]
+    fn allow_all_rule_accepts_database_and_redis_member_names() {
+        for names in [["startIpAddress", "endIpAddress"], ["startIP", "endIP"]] {
+            let rule: FirewallRuleItem = serde_json::from_value(json!({
+                "properties": { names[0]: "0.0.0.0", names[1]: "255.255.255.255" }
+            }))
+            .unwrap();
+            assert!(rule.properties.is_allow_all_internet());
+        }
     }
 
     #[test]

@@ -59,6 +59,7 @@ const MAX_PARALLEL_JOBS: usize = 32;
 const MAX_PARALLEL_REVERSE: usize = 128;
 /// Region used to read the (global) `AzureCloud` service tag; any valid region returns it.
 const SERVICE_TAG_REGION: &str = "westeurope";
+/// ARM API version of the `serviceTags` list call.
 const SERVICE_TAG_API_VERSION: &str = "2024-05-01";
 /// Subscriptions tried (in order) when reading the service tag: a subscription that is not
 /// registered with the network resource provider answers `409` and the next one is used.
@@ -72,6 +73,7 @@ const SERVICE_TAG_MAX_SUBSCRIPTIONS: usize = 8;
 /// merged, inclusive `(first, last)` pairs so membership is a binary search.
 #[derive(Debug, Default)]
 pub struct AzureRanges {
+    /// Sorted, non-overlapping, non-adjacent `(first, last)` address pairs.
     ranges: Vec<(u32, u32)>,
 }
 
@@ -113,20 +115,26 @@ fn parse_cidr_v4(prefix: &str) -> Option<(u32, u32)> {
 /// Subset of the ARM `serviceTags` list response that is needed.
 #[derive(Deserialize)]
 struct ServiceTagList {
+    /// All service tags.
     #[serde(default)]
     values: Vec<ServiceTag>,
 }
 
+/// One service tag of [`ServiceTagList`].
 #[derive(Deserialize)]
 struct ServiceTag {
+    /// Tag name, e.g. `AzureCloud` or `AzureCloud.westeurope`.
     name: String,
+    /// Tag contents.
     #[serde(default)]
     properties: ServiceTagProperties,
 }
 
+/// `properties` of a [`ServiceTag`].
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ServiceTagProperties {
+    /// IPv4 and IPv6 CIDR blocks of the tag.
     #[serde(default)]
     address_prefixes: Vec<String>,
 }
@@ -220,7 +228,7 @@ impl LocationIndex {
                     None => top,
                 }
             };
-            by_public_ip.insert(ip.to_ascii_lowercase(), owner);
+            by_public_ip.insert(ip.to_owned(), owner);
         }
         Self {
             by_fqdn,
@@ -250,25 +258,28 @@ fn top_level_resource_id(id: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Classification of one destination member.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Verdict {
+    /// Location label (one of the `LOC_*` values, a cloud provider or an ambiguity note).
     label: String,
-    /// Tenant resource IDs (empty unless the label is `Azure (tenant resource)`).
-    resources: Vec<String>,
+    /// Tenant resource ID; set only for [`LOC_AZURE_TENANT`].
+    resource: Option<String>,
 }
 
 impl Verdict {
+    /// A verdict that names no tenant resource.
     fn label(label: &str) -> Self {
         Self {
             label: label.to_owned(),
-            resources: Vec::new(),
+            resource: None,
         }
     }
 
-    fn tenant(resources: Vec<String>) -> Self {
+    /// The destination is the tenant resource `resource`.
+    fn tenant(resource: String) -> Self {
         Self {
             label: LOC_AZURE_TENANT.to_owned(),
-            resources,
+            resource: Some(resource),
         }
     }
 }
@@ -304,7 +315,7 @@ impl LocationIndex {
         let text = ip.to_string();
         if is_non_public_ip(&text) {
             return Some(match private_owners.get(&ip).map(Vec::as_slice) {
-                Some([only]) => Verdict::tenant(vec![only.clone()]),
+                Some([only]) => Verdict::tenant(only.clone()),
                 Some([]) | None => Verdict::label(LOC_PRIVATE),
                 Some(many) => Verdict::label(&format!(
                     "Private network (ambiguous: {} Azure resources use this IP)",
@@ -313,7 +324,7 @@ impl LocationIndex {
             });
         }
         if let Some(owner) = self.by_public_ip.get(&text) {
-            return Some(Verdict::tenant(vec![owner.clone()]));
+            return Some(Verdict::tenant(owner.clone()));
         }
         if self.azure.contains(ip) {
             return Some(Verdict::label(LOC_AZURE_OTHER));
@@ -322,8 +333,8 @@ impl LocationIndex {
     }
 }
 
-/// Destination members of one row: its FQDNs and the IPs that do not come from a tenant-matched
-/// FQDN. See [`destination_members`].
+/// Destination of one row: every FQDN and IP address it lands on (which of the IPs are counted is
+/// decided by [`classify_destinations`]).
 struct Members {
     /// Destination hostnames (lowercase).
     fqdns: Vec<String>,
@@ -333,6 +344,7 @@ struct Members {
     via_gateway: bool,
 }
 
+/// Non-empty, trimmed items of an optional comma-separated cell.
 fn split_list(list: Option<&str>) -> impl Iterator<Item = &str> {
     list.into_iter()
         .flat_map(|l| l.split(','))
@@ -341,43 +353,24 @@ fn split_list(list: Option<&str>) -> impl Iterator<Item = &str> {
 }
 
 /// Extracts the destination of a row: the gateway backend when the origin is an Application
-/// Gateway with a backend pool, otherwise the origin. Rows with neither (unrouted, redirect-only,
-/// `No Origin`) have no destination and yield `None`.
+/// Gateway, otherwise the origin. Unrouted and `No Origin` rows, and gateway rows without a
+/// backend pool (redirect, unmatched listener), have no destination and yield `None`.
 fn destination_members(r: &FrontDoorRouteRecord) -> Option<Members> {
     let a = &r.appgw;
-    let (fqdns, ips, via_gateway) = if a.gateway_name.is_some() {
-        // A gateway row without a pool is a redirect / unmatched listener: no destination.
+    let via_gateway = a.gateway_name.is_some();
+    let (fqdns, ips) = if via_gateway {
         a.backend_pool.as_ref()?;
-        (
-            split_list(a.backend_fqdn.as_deref())
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>(),
-            split_list(a.backend_ip.as_deref())
-                .filter_map(|i| i.parse().ok())
-                .collect::<Vec<_>>(),
-            true,
-        )
+        (a.backend_fqdn.as_deref(), a.backend_ip.as_deref())
     } else {
-        (
-            r.origin_fqdn
-                .iter()
-                .map(|f| f.to_ascii_lowercase())
-                .collect::<Vec<_>>(),
-            split_list(r.origin_ip.as_deref())
-                .filter_map(|i| i.parse().ok())
-                .collect::<Vec<_>>(),
-            false,
-        )
+        (r.origin_fqdn.as_deref(), r.origin_ip.as_deref())
     };
-    if fqdns.is_empty() && ips.is_empty() {
-        None
-    } else {
-        Some(Members {
-            fqdns,
-            ips,
-            via_gateway,
-        })
-    }
+    let fqdns: Vec<String> = split_list(fqdns).map(str::to_ascii_lowercase).collect();
+    let ips: Vec<Ipv4Addr> = split_list(ips).filter_map(|i| i.parse().ok()).collect();
+    (!fqdns.is_empty() || !ips.is_empty()).then_some(Members {
+        fqdns,
+        ips,
+        via_gateway,
+    })
 }
 
 /// Resolves the IPv4 addresses that are private to the tenant's NICs, Load Balancer frontends and
@@ -387,19 +380,23 @@ async fn fetch_private_ip_owners(
     ctx: &EnumerationContext,
     ips: &[Ipv4Addr],
 ) -> HashMap<Ipv4Addr, Vec<String>> {
-    // (resource type, KQL that expands the resource into `ip` + `owner` columns for a list).
-    const SOURCES: [(&str, &str); 3] = [
+    // (resource type, its IP configuration array, owner expression). A NIC attached to a VM is
+    // attributed to the VM.
+    const SOURCES: [(&str, &str, &str); 3] = [
         (
             "microsoft.network/networkinterfaces",
-            "mv-expand ipc = properties.ipConfigurations | extend ip = tostring(ipc.properties.privateIPAddress) | where ip in ({list}) | project ip, owner = iff(tostring(properties.virtualMachine.id) != '', tostring(properties.virtualMachine.id), id)",
+            "ipConfigurations",
+            "iff(tostring(properties.virtualMachine.id) != '', tostring(properties.virtualMachine.id), id)",
         ),
         (
             "microsoft.network/loadbalancers",
-            "mv-expand fe = properties.frontendIPConfigurations | extend ip = tostring(fe.properties.privateIPAddress) | where ip in ({list}) | project ip, owner = id",
+            "frontendIPConfigurations",
+            "id",
         ),
         (
             "microsoft.network/applicationgateways",
-            "mv-expand fe = properties.frontendIPConfigurations | extend ip = tostring(fe.properties.privateIPAddress) | where ip in ({list}) | project ip, owner = id",
+            "frontendIPConfigurations",
+            "id",
         ),
     ];
 
@@ -410,10 +407,9 @@ async fn fetch_private_ip_owners(
             .map(|ip| format!("'{ip}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        for (resource_type, body) in SOURCES {
+        for (resource_type, configurations, owner) in SOURCES {
             let kql = format!(
-                "resources | where type =~ '{resource_type}' | {}",
-                body.replace("{list}", &list)
+                "resources | where type =~ '{resource_type}' | mv-expand ipc = properties.{configurations} | extend ip = tostring(ipc.properties.privateIPAddress) | where ip in ({list}) | project ip, owner = {owner}"
             );
             let client = Arc::clone(&ctx.client);
             let subscriptions = Arc::clone(&ctx.subscription_ids);
@@ -464,19 +460,16 @@ pub async fn classify_destinations(
     let started = Instant::now();
     let members: Vec<Option<Members>> = rows.iter().map(destination_members).collect();
 
-    // Unique addresses that still need evidence beyond the in-memory index.
-    let mut private_ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
-    let mut all_ips: BTreeSet<Ipv4Addr> = BTreeSet::new();
-    for m in members.iter().flatten() {
-        for &ip in &m.ips {
-            all_ips.insert(ip);
-            if is_non_public_ip(&ip.to_string()) {
-                private_ips.insert(ip);
-            }
-        }
-    }
-
-    let private_ips: Vec<Ipv4Addr> = private_ips.into_iter().collect();
+    // Unique addresses, split by the kind of evidence they need beyond the in-memory index.
+    let unique_ips: BTreeSet<Ipv4Addr> = members
+        .iter()
+        .flatten()
+        .flat_map(|m| m.ips.iter().copied())
+        .collect();
+    let unique_count = unique_ips.len();
+    let (private_ips, public_ips): (Vec<Ipv4Addr>, Vec<Ipv4Addr>) = unique_ips
+        .into_iter()
+        .partition(|ip| is_non_public_ip(&ip.to_string()));
 
     // Public IPs: the tenant inventory and the Azure ranges decide most of them locally; the rest
     // needs a reverse lookup. This does not depend on the private-IP owners, so both kinds of
@@ -484,7 +477,7 @@ pub async fn classify_destinations(
     let no_owners = HashMap::new();
     let mut verdicts: HashMap<Ipv4Addr, Verdict> = HashMap::new();
     let mut needs_ptr: Vec<Ipv4Addr> = Vec::new();
-    for &ip in all_ips.iter().filter(|ip| !private_ips.contains(ip)) {
+    for ip in public_ips {
         match index.classify_ip_locally(ip, &no_owners) {
             Some(v) => {
                 verdicts.insert(ip, v);
@@ -496,15 +489,10 @@ pub async fn classify_destinations(
         let dns = Arc::clone(dns);
         async move { (ip, dns.reverse_lookup(IpAddr::V4(ip)).await) }
     });
-    let owners_job = async {
-        if private_ips.is_empty() {
-            HashMap::new()
-        } else {
-            fetch_private_ip_owners(ctx, &private_ips).await
-        }
-    };
-    let (private_owners, ptr_results) =
-        tokio::join!(owners_job, collect_bounded(ptr_jobs, MAX_PARALLEL_REVERSE));
+    let (private_owners, ptr_results) = tokio::join!(
+        fetch_private_ip_owners(ctx, &private_ips),
+        collect_bounded(ptr_jobs, MAX_PARALLEL_REVERSE)
+    );
 
     for &ip in &private_ips {
         if let Some(v) = index.classify_ip_locally(ip, &private_owners) {
@@ -538,18 +526,15 @@ pub async fn classify_destinations(
         let mut unmatched_fqdn = m.fqdns.is_empty();
         for fqdn in &m.fqdns {
             match index.by_fqdn.get(fqdn) {
-                Some(id) => parts.push(Verdict::tenant(vec![id.clone()])),
+                Some(id) => parts.push(Verdict::tenant(id.clone())),
                 None => unmatched_fqdn = true,
             }
         }
-        // IPs count when they cannot belong to a tenant-matched FQDN: always for literal / NIC IPs
-        // and direct origins; for DNS-resolved gateway backends only while an FQDN member remains
-        // unexplained (the resolved IPs are not tracked per member).
+        // While every FQDN member is a tenant resource, the IPs are the ones those FQDNs resolved
+        // to and add nothing; only literal / NIC pool IPs still count. Once an FQDN stays
+        // unexplained all IPs count, because resolved IPs are not tracked per member.
         for &ip in &m.ips {
-            let belongs_to_matched_fqdn =
-                m.via_gateway && !static_ips.contains(&ip) && !unmatched_fqdn;
-            let direct_origin_matched = !m.via_gateway && !unmatched_fqdn;
-            if belongs_to_matched_fqdn || direct_origin_matched {
+            if !unmatched_fqdn && !static_ips.contains(&ip) {
                 continue;
             }
             if let Some(v) = verdicts.get(&ip) {
@@ -570,8 +555,7 @@ pub async fn classify_destinations(
         .map(|(p, n)| format!("{p}: {n}"))
         .collect();
     eprintln!(
-        "Classified the destination of {classified} Front Door row(s) ({} unique IP(s), {} reverse lookup(s){}) in {:.2}s.",
-        all_ips.len(),
+        "Classified the destination of {classified} Front Door row(s) ({unique_count} unique IP(s), {} reverse lookup(s){}) in {:.2}s.",
         needs_ptr.len(),
         if providers.is_empty() {
             String::new()
@@ -591,15 +575,11 @@ fn combine(parts: Vec<Verdict>) -> Option<(String, Vec<String>)> {
         return None;
     }
     let labels: BTreeSet<&str> = parts.iter().map(|v| v.label.as_str()).collect();
-    let label = if labels.len() == 1 {
-        labels.iter().next().copied().unwrap_or_default().to_owned()
-    } else {
-        format!(
-            "Mixed: {}",
-            labels.into_iter().collect::<Vec<_>>().join("; ")
-        )
+    let label = match Vec::from_iter(labels).as_slice() {
+        [only] => (*only).to_owned(),
+        many => format!("Mixed: {}", many.join("; ")),
     };
-    let resources: BTreeSet<String> = parts.into_iter().flat_map(|v| v.resources).collect();
+    let resources: BTreeSet<String> = parts.into_iter().filter_map(|v| v.resource).collect();
     Some((label, resources.into_iter().collect()))
 }
 
@@ -610,14 +590,19 @@ fn combine(parts: Vec<Verdict>) -> Option<(String, Vec<String>)> {
 /// One row of the `Ingress Destinations` sheet: a distinct final destination of one FQDN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestinationRow {
+    /// Subscription display name (ID when unknown) of the Front Door.
     pub subscription_name: String,
+    /// Front Door profile name.
     pub front_door_name: String,
+    /// Front Door FQDN (lowercased) the traffic enters on.
     pub fqdn: String,
+    /// Destination location label; empty when the destination could not be classified.
     pub location: String,
     /// Destination hostname(s); empty for IP-only destinations.
     pub destination_fqdn: String,
     /// Destination IPv4 address(es), comma-separated.
     pub destination_ip: String,
+    /// Tenant resource ID(s) of the destination, `; `-separated.
     pub resource_id: String,
     /// Application Gateway(s) the traffic passes through (`-` for direct origins).
     pub via_gateways: String,
@@ -626,7 +611,6 @@ pub struct DestinationRow {
     /// `Yes` when the gateway's default (catch-all) path leads here, `No` otherwise, and `n/a`
     /// for direct origins.
     pub serves_default_path: String,
-    pub backend_health: String,
     /// How many `Front Door Routing` rows lead to this destination.
     pub ingress_rows: usize,
 }
@@ -634,23 +618,29 @@ pub struct DestinationRow {
 /// Accumulator for one destination while scanning the rows.
 #[derive(Default)]
 struct DestinationAcc {
+    /// Destination hostnames.
     destination_fqdn: BTreeSet<String>,
+    /// Destination IPv4 addresses.
     ips: BTreeSet<String>,
+    /// Tenant resource IDs of the destination.
     resource_ids: BTreeSet<String>,
+    /// Application Gateways leading here (empty when only direct origins do).
     gateways: BTreeSet<String>,
+    /// Backend pools / origin groups leading here.
     pools: BTreeSet<String>,
-    health: BTreeSet<String>,
+    /// Some gateway row reaches here through the path-map default.
     default_path: bool,
-    direct: bool,
+    /// Number of routing rows leading here.
     rows: usize,
 }
 
-/// Builds the `Ingress Destinations` summary: one row per (Front Door, FQDN, destination).
+/// Builds the `Ingress Destinations` summary: one row per (subscription, Front Door, FQDN,
+/// location, destination).
 ///
-/// A destination is identified by its hostname when it has one (so the same FQDN reached through
-/// different pools or gateways collapses into one row) and by its IP list otherwise. Rows without
-/// a destination (unrouted, redirect-only) are left out. The result is sorted by subscription,
-/// Front Door, FQDN and destination.
+/// A destination is identified by its hostname list when it has one (so the same FQDN reached
+/// through different pools or gateways collapses into one row); otherwise by its IP list behind a
+/// gateway, or by its origin group for direct origins. Rows without a destination (unrouted,
+/// redirect-only) are left out. The result is sorted by those keys.
 pub fn summarize_destinations(rows: &[FrontDoorRouteRecord]) -> Vec<DestinationRow> {
     // (subscription, front door, fqdn, location, destination key)
     type Key = (String, String, String, String, String);
@@ -662,17 +652,11 @@ pub fn summarize_destinations(rows: &[FrontDoorRouteRecord]) -> Vec<DestinationR
         };
         let a = &r.appgw;
         let ips: BTreeSet<String> = m.ips.iter().map(Ipv4Addr::to_string).collect();
-        // Identity of the destination: its hostname when it has one (so the same FQDN reached
-        // through different pools or gateways collapses into one row); for IP-only destinations
-        // behind a gateway the IP list; for IP-only direct origins the origin group, so a group
-        // of N origin IPs is one row instead of N.
-        let ip_list = ips.iter().cloned().collect::<Vec<_>>().join(",");
-        let dest_key = if !m.fqdns.is_empty() {
-            m.fqdns.join(",")
-        } else if !m.via_gateway {
-            r.origin_group.clone().unwrap_or(ip_list)
-        } else {
-            ip_list
+        let dest_key = match &r.origin_group {
+            _ if !m.fqdns.is_empty() => m.fqdns.join(","),
+            // One row for an origin group of N literal IPs instead of N rows.
+            Some(group) if !m.via_gateway => group.clone(),
+            _ => Vec::from_iter(ips.iter().map(String::as_str)).join(","),
         };
         let key = (
             r.subscription_name
@@ -692,15 +676,10 @@ pub fn summarize_destinations(rows: &[FrontDoorRouteRecord]) -> Vec<DestinationR
         if m.via_gateway {
             acc.gateways.extend(a.gateway_name.clone());
             acc.pools.extend(a.backend_pool.clone());
-            acc.default_path |= a
-                .path_match
-                .as_deref()
-                .is_some_and(|p| p.contains("(default)"));
-            acc.health.extend(a.backend_health.clone());
+            acc.default_path |= a.serves_default;
         } else {
             // Direct origin: the origin group plays the role of the gateway's backend pool.
             acc.pools.extend(r.origin_group.clone());
-            acc.direct = true;
         }
         acc.rows += 1;
     }
@@ -710,38 +689,32 @@ pub fn summarize_destinations(rows: &[FrontDoorRouteRecord]) -> Vec<DestinationR
         .map(
             |((subscription_name, front_door_name, fqdn, location, _), acc)| {
                 let join =
-                    |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(", ");
+                    |set: BTreeSet<String>, separator: &str| Vec::from_iter(set).join(separator);
+                let join_or_dash = |set: BTreeSet<String>| {
+                    if set.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        join(set, ", ")
+                    }
+                };
+                let serves_default_path = if acc.gateways.is_empty() {
+                    "n/a (direct origin)"
+                } else if acc.default_path {
+                    "Yes"
+                } else {
+                    "No"
+                };
                 DestinationRow {
                     subscription_name,
                     front_door_name,
                     fqdn,
                     location,
-                    destination_fqdn: join(&acc.destination_fqdn),
-                    destination_ip: join(&acc.ips),
-                    resource_id: acc
-                        .resource_ids
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                    via_gateways: if acc.gateways.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        join(&acc.gateways)
-                    },
-                    via_pools: if acc.pools.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        join(&acc.pools)
-                    },
-                    serves_default_path: if acc.gateways.is_empty() {
-                        "n/a (direct origin)".to_owned()
-                    } else if acc.default_path {
-                        "Yes".to_owned()
-                    } else {
-                        "No".to_owned()
-                    },
-                    backend_health: join(&acc.health),
+                    destination_fqdn: join(acc.destination_fqdn, ", "),
+                    destination_ip: join(acc.ips, ", "),
+                    resource_id: join(acc.resource_ids, "; "),
+                    via_gateways: join_or_dash(acc.gateways),
+                    via_pools: join_or_dash(acc.pools),
+                    serves_default_path: serves_default_path.to_owned(),
                     ingress_rows: acc.rows,
                 }
             },
@@ -792,7 +765,7 @@ mod tests {
     #[test]
     fn reverse_dns_names_reveal_well_known_clouds() {
         assert_eq!(
-            provider_from_ptr("server-54-230-183-123.mxp64.r.cloudfront.net"),
+            provider_from_ptr("server-198-51-100-7.mxp64.r.cloudfront.net"),
             Some("AWS")
         );
         assert_eq!(
@@ -802,6 +775,7 @@ mod tests {
         assert_eq!(provider_from_ptr("host.example.org"), None);
     }
 
+    /// An index knowing one tenant hostname, one tenant public IP and `20.0.0.0/8` as Azure.
     fn index() -> LocationIndex {
         let mut by_fqdn = HashMap::new();
         by_fqdn.insert(
@@ -835,14 +809,15 @@ mod tests {
             .unwrap();
         assert_eq!(v.label, LOC_AZURE_TENANT);
         assert_eq!(
-            v.resources,
-            vec!["/subscriptions/s/.../virtualMachines/vm1".to_owned()]
+            v.resource.as_deref(),
+            Some("/subscriptions/s/.../virtualMachines/vm1")
         );
         assert_eq!(
             idx.classify_ip_locally("10.0.0.4".parse().unwrap(), &owners)
                 .unwrap()
-                .resources,
-            vec!["/vm/a".to_owned()]
+                .resource
+                .as_deref(),
+            Some("/vm/a")
         );
         assert!(
             idx.classify_ip_locally("10.0.0.5".parse().unwrap(), &owners)
@@ -864,7 +839,7 @@ mod tests {
         );
         // Public, not ours, not Azure: needs reverse DNS.
         assert!(
-            idx.classify_ip_locally("62.241.10.1".parse().unwrap(), &owners)
+            idx.classify_ip_locally("203.0.113.1".parse().unwrap(), &owners)
                 .is_none()
         );
     }
@@ -875,7 +850,7 @@ mod tests {
         assert_eq!(one.0, "AWS");
         let mixed = combine(vec![
             Verdict::label(LOC_EXTERNAL),
-            Verdict::tenant(vec!["/x".to_owned()]),
+            Verdict::tenant("/x".to_owned()),
         ])
         .unwrap();
         assert_eq!(
@@ -886,6 +861,7 @@ mod tests {
         assert!(combine(Vec::new()).is_none());
     }
 
+    /// A classified Front Door row; `gateway` is `(name, pool, path match)`.
     fn row(
         fqdn: &str,
         gateway: Option<(&str, &str, &str)>,
@@ -902,6 +878,7 @@ mod tests {
                 gateway_name: Some(gw.to_owned()),
                 backend_pool: Some(pool.to_owned()),
                 path_match: Some(path.to_owned()),
+                serves_default: path == "(default)",
                 backend_fqdn: backend_fqdn.map(str::to_owned),
                 backend_ip: Some(ip.to_owned()),
                 ..AppGwChain::default()

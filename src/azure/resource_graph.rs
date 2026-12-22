@@ -23,7 +23,7 @@ const RESOURCE_GRAPH_API_PATH: &str =
     "/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01";
 
 /// Azure Resource Graph accepts at most 1,000 subscription IDs per query request.
-pub const MAX_SUBSCRIPTIONS_PER_QUERY: usize = 1_000;
+const MAX_SUBSCRIPTIONS_PER_QUERY: usize = 1_000;
 
 /// Maximum rows returned per Resource Graph page (the ARG hard limit for `$top`).
 const PAGE_SIZE: u32 = 1_000;
@@ -32,9 +32,8 @@ const PAGE_SIZE: u32 = 1_000;
 /// request per page does not copy them.
 #[derive(Debug, Serialize)]
 struct ResourceGraphRequest<'a> {
-    /// Subscriptions to scope the query to (omitted from the JSON when `None`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    subscriptions: Option<&'a [String]>,
+    /// Subscriptions to scope the query to.
+    subscriptions: &'a [String],
     /// KQL query text.
     query: &'a str,
     /// Paging and result-shape options.
@@ -67,6 +66,15 @@ struct ResourceGraphResponse {
     skip_token: Option<String>,
 }
 
+/// Renders `values` as the body of a KQL `in (...)` list: each quoted, with `'` doubled.
+pub fn quoted_list<S: AsRef<str>>(values: &[S]) -> String {
+    values
+        .iter()
+        .map(|v| format!("'{}'", v.as_ref().replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Executes a KQL query against Azure Resource Graph across the given subscriptions,
 /// automatically batching subscriptions in chunks of 1,000 and following `$skipToken`
 /// pagination until all rows are collected.
@@ -95,7 +103,7 @@ pub async fn query_all(
 
         loop {
             let request = ResourceGraphRequest {
-                subscriptions: Some(chunk),
+                subscriptions: chunk,
                 query: kql_query,
                 options: ResourceGraphOptions {
                     result_format: "objectArray",

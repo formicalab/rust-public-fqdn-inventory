@@ -24,15 +24,16 @@
 
 pub mod app_gateway;
 pub mod appgw_chain;
-pub mod appgw_health;
 pub mod dns;
 pub mod firewall;
 pub mod front_door;
 pub mod paas;
 pub mod public_ip;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+use serde_json::Value;
 
 use crate::azure::ArmClient;
 use crate::azure::subscriptions::Subscription;
@@ -87,7 +88,51 @@ impl EnumerationContext {
     }
 }
 
+/// String at the JSON `pointer` of `value`, if present.
+fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value.pointer(pointer).and_then(Value::as_str)
+}
+
+/// `true` only when the JSON `pointer` of `value` holds the boolean `true`.
+fn flag(value: &Value, pointer: &str) -> bool {
+    value.pointer(pointer).and_then(Value::as_bool) == Some(true)
+}
+
+/// Array at the JSON `pointer` of `value`; empty when absent or not an array.
+fn array_at<'a>(value: &'a Value, pointer: &str) -> &'a [Value] {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Items of the array `value[key]` (empty when missing or not an array).
+fn json_items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The `properties` object of an ARM sub-resource, or the value itself where Resource Graph
+/// already flattened it (both shapes occur).
+fn properties_of(value: &Value) -> &Value {
+    value.get("properties").unwrap_or(value)
+}
+
+/// Comma-joins a sorted set of `PROTO:PORT` entries for the port column; `None` when empty.
+fn join_ports(ports: &BTreeSet<String>) -> Option<String> {
+    (!ports.is_empty()).then(|| {
+        ports
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 /// Combined output of Azure control-plane enumeration.
+#[derive(Default)]
 pub struct EnumerationOutput {
     /// Exposure records (deduplicated, sorted) for the "Public FQDNs" report.
     pub records: Vec<ExposureRecord>,
@@ -116,13 +161,7 @@ pub struct EnumerationOutput {
 /// aborts the run (`try_join!` cancels the remaining branches).
 pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput> {
     if ctx.subscription_ids.is_empty() {
-        return Ok(EnumerationOutput {
-            records: Vec::new(),
-            fd_routes: Vec::new(),
-            nva_firewall_ips: HashSet::new(),
-            appgw_frontends: appgw_chain::AppGwFrontendIndex::default(),
-            pip_data: public_ip::PublicIpData::default(),
-        });
+        return Ok(EnumerationOutput::default());
     }
 
     // Branch: Front Door ARG rows, then the ARM fan-out per profile.
@@ -229,7 +268,6 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     );
 
     let nva_firewall_ips = public_ip::collect_nva_firewall_public_ips(&pip_data);
-    let fd_routes = fd.fd_routes;
 
     // Reuse the Front Door record vector as the accumulator (usually the largest one).
     let mut combined = fd.records;
@@ -241,7 +279,7 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
     deduplicate_and_sort(&mut combined);
     Ok(EnumerationOutput {
         records: combined,
-        fd_routes,
+        fd_routes: fd.fd_routes,
         nva_firewall_ips,
         appgw_frontends,
         pip_data,
@@ -249,8 +287,12 @@ pub async fn enumerate_all(ctx: &EnumerationContext) -> Result<EnumerationOutput
 }
 
 /// Sorts records by subscription (display name, ID), resource group, resource kind and name,
-/// endpoint kind, endpoint and resource ID (all case-insensitive) so the report is stable across
-/// runs, then drops repeats of the same (category, endpoint, resource) keeping the first one.
+/// endpoint kind, endpoint and resource ID (all case-insensitive), then drops repeats of the same
+/// (category, endpoint, resource) keeping the first one.
+///
+/// Category and Public IP break the remaining ties: direct Public IPs are produced in hash-map
+/// order, so without them a resource reached through two addresses under one name would keep a
+/// different address from run to run.
 ///
 /// Sort keys are computed once per record (`sort_by_cached_key`) instead of per comparison.
 fn deduplicate_and_sort(records: &mut Vec<ExposureRecord>) {
@@ -269,6 +311,8 @@ fn deduplicate_and_sort(records: &mut Vec<ExposureRecord>) {
             r.endpoint_kind,
             r.endpoint.to_ascii_lowercase(),
             normalize_resource_id(&r.resource_id),
+            r.category,
+            r.public_ip.clone(),
         )
     });
 
@@ -287,6 +331,7 @@ mod tests {
     use super::*;
     use crate::model::{EndpointKind, ExposureCategory};
 
+    /// A minimal PaaS record; the endpoint doubles as resource name.
     fn rec(sub_name: &str, rg: &str, kind: &str, ep: &str) -> ExposureRecord {
         ExposureRecord {
             endpoint: ep.to_owned(),
@@ -296,7 +341,6 @@ mod tests {
             public_ip: None,
             port: Some("TCP:443".to_owned()),
             category: ExposureCategory::PaasPublicEndpoint,
-            tenant_id: None,
             subscription_id: format!("id-{sub_name}"),
             subscription_name: Some(sub_name.to_owned()),
             resource_group: rg.to_owned(),
@@ -306,10 +350,26 @@ mod tests {
             resource_id: format!(
                 "/subscriptions/{sub_name}/resourceGroups/{rg}/providers/{kind}/{ep}"
             ),
-            location: None,
             details: None,
             tls: None,
             backed_by_nva_firewall: false,
+        }
+    }
+
+    #[test]
+    fn keeps_the_same_public_ip_of_a_duplicate_endpoint_whatever_the_input_order() {
+        let with_ip = |ip: &str| {
+            let mut record = rec("Sub-A", "rg-a", "Microsoft.Web/sites", "a.contoso.com");
+            record.public_ip = Some(ip.to_owned());
+            record
+        };
+        for ips in [
+            ["198.51.100.1", "198.51.100.2"],
+            ["198.51.100.2", "198.51.100.1"],
+        ] {
+            let mut records = ips.map(with_ip).to_vec();
+            deduplicate_and_sort(&mut records);
+            assert_eq!(records, [with_ip("198.51.100.1")]);
         }
     }
 

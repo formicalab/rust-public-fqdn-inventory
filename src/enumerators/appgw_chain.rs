@@ -5,15 +5,18 @@
 //! (host header + origin ports + route path patterns):
 //!
 //! 1. **Listener**: listeners bound to that public frontend whose host name(s) match the host
-//!    header (`originHostHeader`, else the requested Front Door FQDN). v2 rule priority decides
-//!    among several matches; ties fall back to exact > wildcard > basic listener.
+//!    header (`originHostHeader`, else the requested Front Door FQDN). The origin's ports and
+//!    HTTPS are preferred, then the v2 rule priority decides; ties fall back to
+//!    exact > wildcard > basic listener (see [`Gateway::resolve`]).
 //! 2. **Rule / path map**: every path rule whose paths overlap the Front Door route patterns,
 //!    plus the path-map default.
 //! 3. **Backend pool + HTTP settings**: pool members (FQDN, IP, NIC IP configuration) and the
 //!    host header the gateway sends to the backend.
 //!
-//! One Front Door origin row becomes one row per distinct backend pool, so FQDNs and IPs of the
-//! final destinations can be correlated directly.
+//! One Front Door origin row becomes one row per distinct target (pool, settings, redirect), so
+//! FQDNs and IPs of the final destinations can be correlated directly.
+//!
+//! The ARM JSON accessors shared with [`crate::enumerators::app_gateway`] live here too.
 //!
 //! # Pipeline
 //!
@@ -27,14 +30,14 @@
 //! 3. **Resolve NIC IPs**: pools can reference NIC IP configurations instead of addresses, so the
 //!    private IPs behind those IDs are looked up with a few concurrent Resource Graph queries.
 //! 4. **Expand** (pure, synchronous, [`expand_routes`]): replay each row against its gateway and
-//!    emit one row per backend pool. Many rows typically share the same replay inputs (same
+//!    emit one row per backend target. Many rows typically share the same replay inputs (same
 //!    gateway frontend, host header, origin ports and route patterns), so the replay result is
 //!    memoized and only cloned/stamped per row.
 //!
 //! The FQDN members of the final pools are resolved to IPs later by
 //! [`finalize_backend_ips`] (called from the DNS phase once resolution results are known).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,8 +45,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::azure::resource_graph;
-use crate::enumerators::EnumerationContext;
 use crate::enumerators::public_ip::PublicIpData;
+use crate::enumerators::{EnumerationContext, json_items as array, properties_of as props};
 use crate::model::{AppGwChain, FrontDoorRouteRecord, normalize_fqdn, normalize_resource_id};
 use crate::pool::collect_bounded;
 
@@ -60,7 +63,7 @@ const MAX_PARALLEL_GATEWAY_FETCHES: usize = 16;
 const MAX_PARALLEL_NIC_QUERIES: usize = 4;
 
 /// Public frontend of an Application Gateway, keyed by IP address in [`AppGwFrontendIndex`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct GatewayRef {
     /// ARM resource ID of the gateway (original casing, used for the ARM GET and reporting).
     pub id: String,
@@ -74,7 +77,8 @@ pub struct GatewayRef {
 /// Public frontend IP -> Application Gateway lookup built from the Resource Graph gateway rows.
 #[derive(Debug, Default)]
 pub struct AppGwFrontendIndex {
-    /// Lowercased public IP address -> owning gateway frontend.
+    /// Public IP address -> owning gateway frontend. Only IPv4 keys can ever match, because
+    /// Front Door origin IPs never include IPv6.
     by_public_ip: HashMap<String, GatewayRef>,
 }
 
@@ -87,37 +91,26 @@ impl AppGwFrontendIndex {
     pub fn from_rows(rows: &[Value], pip_data: &PublicIpData) -> Self {
         let mut by_public_ip = HashMap::new();
         for row in rows {
-            let (Some(id), Some(name)) = (
+            let (Some(id), Some(name), Some(properties)) = (
                 row.get("id").and_then(Value::as_str),
                 row.get("name").and_then(Value::as_str),
+                row.get("properties"),
             ) else {
                 continue;
             };
-            let Some(frontends) = row
-                .pointer("/properties/frontendIPConfigurations")
-                .and_then(Value::as_array)
-            else {
-                continue;
-            };
-            for fe in frontends {
-                let Some(pip_id) = fe
-                    .pointer("/properties/publicIPAddress/id")
-                    .and_then(Value::as_str)
-                else {
+            for (frontend_id, pip_id) in public_frontend_ids(properties) {
+                let (Some(frontend_id), Some(pip)) = (
+                    frontend_id,
+                    pip_data.by_id.get(&normalize_resource_id(pip_id)),
+                ) else {
                     continue;
                 };
-                let Some(pip) = pip_data.by_id.get(&normalize_resource_id(pip_id)) else {
-                    continue;
-                };
-                let ip = pip.ip_address.trim().to_ascii_lowercase();
-                let Some(frontend_id) = fe.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
+                let ip = pip.ip_address.trim();
                 if ip.is_empty() {
                     continue;
                 }
                 by_public_ip.insert(
-                    ip,
+                    ip.to_owned(),
                     GatewayRef {
                         id: id.to_owned(),
                         name: name.to_owned(),
@@ -128,23 +121,77 @@ impl AppGwFrontendIndex {
         }
         Self { by_public_ip }
     }
+}
 
-    /// `true` when no gateway exposes a public frontend (chain correlation can be skipped).
-    pub fn is_empty(&self) -> bool {
-        self.by_public_ip.is_empty()
-    }
+// ---------------------------------------------------------------------------------------------
+// ARM JSON accessors (the `pub(super)` one is shared with `app_gateway`)
+// ---------------------------------------------------------------------------------------------
 
-    /// Finds the gateway frontend owning `ip` (case-insensitive for IPv6, whitespace-tolerant).
-    /// Allocation-free for the common already-lowercase case because it runs once per origin IP
-    /// of every Front Door row.
-    fn lookup(&self, ip: &str) -> Option<&GatewayRef> {
-        let ip = ip.trim();
-        if ip.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.by_public_ip.get(&ip.to_ascii_lowercase())
-        } else {
-            self.by_public_ip.get(ip)
-        }
-    }
+/// Lowercased ID of the sub-resource referenced by `v[key].id` (an ARM `SubResource` reference).
+pub(super) fn ref_id(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|r| r.get("id"))
+        .and_then(Value::as_str)
+        .map(normalize_resource_id)
+        .filter(|s| !s.is_empty())
+}
+
+/// Trimmed, non-empty string value of `v[key]`.
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Last `/`-separated segment of an ARM ID (the resource name).
+fn leaf(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// Reads a `u16` port from a JSON number (out-of-range values are ignored).
+fn port_of(v: &Value, key: &str) -> Option<u16> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+}
+
+/// `(frontend configuration ID, Public IP ID)` of every public frontend of a gateway, both as
+/// written in the payload. Private frontends (no Public IP reference) are left out.
+pub(super) fn public_frontend_ids(
+    gateway_props: &Value,
+) -> impl Iterator<Item = (Option<&str>, &str)> {
+    array(gateway_props, "frontendIPConfigurations")
+        .iter()
+        .filter_map(|fe| {
+            let pip_id = fe.pointer("/properties/publicIPAddress/id")?.as_str()?;
+            Some((fe.get("id").and_then(Value::as_str), pip_id))
+        })
+}
+
+/// Lowercased `frontendPorts` ID -> port number; listeners refer to their port by ID.
+pub(super) fn frontend_ports(gateway_props: &Value) -> HashMap<String, u16> {
+    array(gateway_props, "frontendPorts")
+        .iter()
+        .filter_map(|fp| {
+            let id = fp.get("id").and_then(Value::as_str)?;
+            Some((normalize_resource_id(id), port_of(props(fp), "port")?))
+        })
+        .collect()
+}
+
+/// Normalized host names of a listener: single-site listeners use `hostName`, multi-site ones
+/// `hostNames`. Empty means a *basic* listener that accepts every host.
+pub(super) fn listener_hosts(listener_props: &Value) -> Vec<String> {
+    str_of(listener_props, "hostName")
+        .into_iter()
+        .chain(
+            array(listener_props, "hostNames")
+                .iter()
+                .filter_map(Value::as_str),
+        )
+        .filter_map(normalize_fqdn)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -153,7 +200,7 @@ impl AppGwFrontendIndex {
 
 /// What a rule (or a path rule / path-map default) sends traffic to. All IDs are lowercased ARM
 /// resource IDs that key into the owning [`Gateway`] maps.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 struct Target {
     /// Backend address pool ID.
     pool: Option<String>,
@@ -184,8 +231,7 @@ struct Listener {
     port: Option<u16>,
     /// `Http` / `Https` (defaults to `Http` when absent).
     protocol: String,
-    /// Normalized host names (single `hostName` plus multi-site `hostNames`, may contain
-    /// wildcards). Empty for a *basic* listener that accepts any host.
+    /// Host names, possibly with wildcards (see [`listener_hosts`]).
     hosts: Vec<String>,
 }
 
@@ -194,8 +240,6 @@ struct Listener {
 struct Rule {
     /// Rule name.
     name: String,
-    /// Lowercased ID of the listener this rule serves.
-    listener_id: String,
     /// `Basic` or `PathBasedRouting` (defaults to `Basic`).
     rule_type: String,
     /// v2 rule priority (lower number = evaluated first); `None` on v1 gateways.
@@ -206,10 +250,9 @@ struct Rule {
     path_map: Option<String>,
 }
 
-/// A URL path (gateway path rule) or Front Door route pattern, pre-normalized **once** so the
-/// overlap test never allocates. Path rules are tested against every Front Door pattern of every
-/// replayed row, so normalizing at parse time removes the dominant allocation in the hot loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A URL path (gateway path rule) or Front Door route pattern, pre-normalized once so the
+/// overlap test, which runs for every path of every replay, never allocates.
+#[derive(Debug)]
 struct PathSpec {
     /// Original text, exactly as shown to the user in the `path match` column.
     raw: String,
@@ -223,11 +266,16 @@ struct PathSpec {
 impl PathSpec {
     /// Pre-computes the normalized form of `raw` (see [`PathSpec::prefix`]).
     fn new(raw: &str) -> Self {
-        let (prefix, wildcard) = split_wildcard(&normalize_path(raw));
+        let mut path = raw.trim().to_ascii_lowercase();
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+        let wildcard_at = path.find(['*', '?']);
+        let prefix = path[..wildcard_at.unwrap_or(path.len())].trim_end_matches('/');
         Self {
             raw: raw.to_owned(),
-            prefix,
-            wildcard,
+            prefix: prefix.to_owned(),
+            wildcard: wildcard_at.is_some(),
         }
     }
 }
@@ -251,7 +299,7 @@ struct PathMap {
 }
 
 /// One backend pool member.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Member {
     /// Literal IP address.
     Ip(String),
@@ -305,11 +353,8 @@ struct Redirect {
 struct Gateway {
     /// All HTTP listeners (public and private frontends).
     listeners: Vec<Listener>,
-    /// All request routing rules in ARM order.
-    rules: Vec<Rule>,
-    /// Index of the first rule serving each listener ID, so listener -> rule is O(1) instead of
-    /// a scan of every rule per candidate listener. Built at the end of [`Gateway::parse`].
-    rule_by_listener: HashMap<String, usize>,
+    /// Request routing rules by the lowercased ID of the listener each one serves.
+    rules: HashMap<String, Rule>,
     /// URL path maps by ID.
     path_maps: HashMap<String, PathMap>,
     /// Backend address pools by ID.
@@ -318,48 +363,6 @@ struct Gateway {
     settings: HashMap<String, Settings>,
     /// Redirect configurations by ID.
     redirects: HashMap<String, Redirect>,
-}
-
-/// Lowercased ID of the sub-resource referenced by `v[key].id` (an ARM `SubResource` reference).
-fn ref_id(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(|r| r.get("id"))
-        .and_then(Value::as_str)
-        .map(normalize_resource_id)
-        .filter(|s| !s.is_empty())
-}
-
-/// Trimmed, non-empty string value of `v[key]`.
-fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-/// Last `/`-separated segment of an ARM ID (the resource name).
-fn leaf(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
-}
-
-/// ARM nests settings under `properties`; tolerate flattened objects too.
-fn props(v: &Value) -> &Value {
-    v.get("properties").unwrap_or(v)
-}
-
-/// Array value of `v[key]`, or an empty slice.
-fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-/// Reads a `u16` port from a JSON number (out-of-range values are ignored).
-fn port_of(v: &Value, key: &str) -> Option<u16> {
-    v.get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u16::try_from(n).ok())
 }
 
 /// Extracts a routing target from a rule / path rule / path map. Path maps name their fallback
@@ -400,44 +403,20 @@ impl Gateway {
     fn parse(value: &Value) -> Self {
         let p = props(value);
         let mut gw = Gateway::default();
-
-        // Listeners refer to their port by ID; resolve the port numbers first.
-        let mut frontend_ports: HashMap<String, u16> = HashMap::new();
-        for fp in array(p, "frontendPorts") {
-            if let (Some(id), Some(port)) = (
-                fp.get("id").and_then(Value::as_str),
-                port_of(props(fp), "port"),
-            ) {
-                frontend_ports.insert(normalize_resource_id(id), port);
-            }
-        }
+        let ports = frontend_ports(p);
 
         for l in array(p, "httpListeners") {
             let lp = props(l);
             let (Some(id), Some(name)) = (str_of(l, "id"), str_of(l, "name")) else {
                 continue;
             };
-            // A listener is either single-site (`hostName`) or multi-site (`hostNames`); an
-            // empty list means a basic listener that accepts every host.
-            let mut hosts = Vec::new();
-            if let Some(h) = str_of(lp, "hostName").and_then(normalize_fqdn) {
-                hosts.push(h);
-            }
-            hosts.extend(
-                lp.get("hostNames")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter_map(normalize_fqdn),
-            );
             gw.listeners.push(Listener {
                 id: normalize_resource_id(id),
                 name: name.to_owned(),
                 frontend_id: ref_id(lp, "frontendIPConfiguration").unwrap_or_default(),
-                port: ref_id(lp, "frontendPort").and_then(|id| frontend_ports.get(&id).copied()),
+                port: ref_id(lp, "frontendPort").and_then(|id| ports.get(&id).copied()),
                 protocol: str_of(lp, "protocol").unwrap_or("Http").to_owned(),
-                hosts,
+                hosts: listener_hosts(lp),
             });
         }
 
@@ -447,9 +426,10 @@ impl Gateway {
             else {
                 continue;
             };
-            gw.rules.push(Rule {
+            // Azure allows one rule per listener; should malformed data have several, the first
+            // one wins.
+            gw.rules.entry(listener_id).or_insert_with(|| Rule {
                 name: name.to_owned(),
-                listener_id,
                 rule_type: str_of(rp, "ruleType").unwrap_or("Basic").to_owned(),
                 priority: rp
                     .get("priority")
@@ -458,13 +438,6 @@ impl Gateway {
                 target: parse_target(rp),
                 path_map: ref_id(rp, "urlPathMap"),
             });
-        }
-        // Azure allows one rule per listener; if malformed data has several, the first wins
-        // (matching the previous linear `find`).
-        for (i, rule) in gw.rules.iter().enumerate() {
-            gw.rule_by_listener
-                .entry(rule.listener_id.clone())
-                .or_insert(i);
         }
 
         for m in array(p, "urlPathMaps") {
@@ -476,11 +449,8 @@ impl Gateway {
                 .map(|pr| {
                     let prp = props(pr);
                     PathRule {
-                        paths: prp
-                            .get("paths")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
+                        paths: array(prp, "paths")
+                            .iter()
                             .filter_map(Value::as_str)
                             .map(PathSpec::new)
                             .collect(),
@@ -572,15 +542,9 @@ impl Gateway {
         gw
     }
 
-    /// The routing rule serving `listener_id` (O(1) through [`Gateway::rule_by_listener`]).
-    fn rule_for_listener(&self, listener_id: &str) -> Option<&Rule> {
-        self.rule_by_listener
-            .get(listener_id)
-            .map(|&i| &self.rules[i])
-    }
-
-    /// Replays a Front Door request against the gateway; one [`HopResult`] per winning listener
-    /// (several only when the requested Front Door domain is itself a wildcard).
+    /// Replays a Front Door request against the gateway and returns one chain template (all but
+    /// the gateway identity and host header sent, see [`stamp`]) per backend target of each
+    /// winning listener (several listeners only when the host header is itself a wildcard).
     ///
     /// Selection mirrors how the gateway picks a listener:
     /// 1. only listeners on the matched **public** frontend are considered (that is the address
@@ -593,21 +557,19 @@ impl Gateway {
     /// 6. the lowest v2 rule priority number wins; ties are broken by host specificity
     ///    (exact, then wildcard, then basic listener), then ARM order.
     ///
-    /// The result depends only on the inputs in `ctx`, which is what makes memoizing it per
-    /// distinct context safe (see [`expand_routes`]).
-    fn resolve(&self, ctx: &HopContext<'_>) -> Vec<HopResult> {
-        let host_is_wild = ctx.host.contains(['*', '?']);
-
-        // Listeners on the public frontend whose host names match, ranked by specificity, that
-        // also have a routing rule.
-        let mut candidates: Vec<(&Listener, u8)> = self
+    /// The result depends only on the inputs in `ctx` (`nic_ips` is fixed for a run), which is
+    /// what makes memoizing it per distinct context safe (see [`expand_routes`]).
+    fn resolve(&self, ctx: &HopContext<'_>, nic_ips: &HashMap<String, String>) -> Vec<AppGwChain> {
+        let mut matching = self
             .listeners
             .iter()
             .filter(|l| l.frontend_id == ctx.frontend_id)
             .filter_map(|l| host_rank(&l.hosts, ctx.host).map(|rank| (l, rank)))
+            .peekable();
+        let host_matched = matching.peek().is_some();
+        let mut candidates: Vec<(&Listener, u8, &Rule)> = matching
+            .filter_map(|(l, rank)| self.rules.get(&l.id).map(|rule| (l, rank, rule)))
             .collect();
-        let host_matched = !candidates.is_empty();
-        candidates.retain(|(l, _)| self.rule_for_listener(&l.id).is_some());
 
         if candidates.is_empty() {
             let status = if host_matched {
@@ -615,45 +577,39 @@ impl Gateway {
             } else {
                 format!("No Listener Match (host '{}')", ctx.host)
             };
-            return vec![HopResult::unmatched(status)];
+            return vec![AppGwChain {
+                status: Some(status),
+                ..AppGwChain::default()
+            }];
         }
 
         let wanted = [ctx.https_port.unwrap_or(443), ctx.http_port.unwrap_or(80)];
         let mut notes: Vec<String> = Vec::new();
         let on_wanted_port = |l: &Listener| l.port.is_some_and(|p| wanted.contains(&p));
-        if candidates.iter().any(|(l, _)| on_wanted_port(l)) {
-            candidates.retain(|(l, _)| on_wanted_port(l));
+        if candidates.iter().any(|(l, ..)| on_wanted_port(l)) {
+            candidates.retain(|(l, ..)| on_wanted_port(l));
         } else {
             // Keep the candidates (the gateway may still be reachable on a custom port) but flag it.
             notes.push(format!("port mismatch: origin {}/{}", wanted[0], wanted[1]));
         }
 
-        let https_count = candidates
-            .iter()
-            .filter(|(l, _)| l.protocol.eq_ignore_ascii_case("https"))
-            .count();
-        if https_count > 0 && https_count != candidates.len() {
-            candidates.retain(|(l, _)| l.protocol.eq_ignore_ascii_case("https"));
+        let is_https = |l: &Listener| l.protocol.eq_ignore_ascii_case("https");
+        if candidates.iter().any(|(l, ..)| is_https(l)) {
+            candidates.retain(|(l, ..)| is_https(l));
         }
 
-        // `sort_by_cached_key` is stable, so equal (priority, rank) keep ARM order. Rules without
-        // a priority (v1 gateways) sort last.
-        candidates.sort_by_cached_key(|(l, rank)| {
-            let priority = self
-                .rule_for_listener(&l.id)
-                .and_then(|r| r.priority)
-                .unwrap_or(u32::MAX);
-            (priority, *rank)
-        });
-        let overlapping = candidates.len() - 1;
-        if host_is_wild {
-            // A wildcard Front Door domain can be served by several different listeners, so all
-            // candidates are reported instead of just the winner.
+        // Stable sort: equal (priority, rank) keep ARM order. Rules without a priority (v1
+        // gateways) sort last.
+        candidates.sort_by_key(|(_, rank, rule)| (rule.priority.unwrap_or(u32::MAX), *rank));
+        if ctx.host.contains(['*', '?']) {
+            // A wildcard host can be served by several different listeners, so all candidates are
+            // reported instead of just the winner.
             notes.push("wildcard Front Door domain".to_owned());
         } else {
-            if overlapping > 0 {
+            if candidates.len() > 1 {
                 notes.push(format!(
-                    "{overlapping} lower-precedence listener(s) also match"
+                    "{} lower-precedence listener(s) also match",
+                    candidates.len() - 1
                 ));
             }
             candidates.truncate(1);
@@ -661,23 +617,23 @@ impl Gateway {
 
         candidates
             .into_iter()
-            .filter_map(|(listener, rank)| {
-                let rule = self.rule_for_listener(&listener.id)?;
-                Some(self.build_hop(ctx, listener, rank, rule, &notes))
+            .flat_map(|(listener, rank, rule)| {
+                self.listener_chains(ctx, listener, rank, rule, &notes, nic_ips)
             })
             .collect()
     }
 
-    /// Builds the hop for one winning listener: describes listener + rule and expands the rule
-    /// into one [`HopTarget`] per distinct (pool, settings, redirect) combination.
-    fn build_hop(
+    /// Templates for one winning listener: one per distinct (pool, settings, redirect) target its
+    /// rule can reach, or a single backend-less one when it reaches none.
+    fn listener_chains(
         &self,
         ctx: &HopContext<'_>,
         listener: &Listener,
         rank: u8,
         rule: &Rule,
         notes: &[String],
-    ) -> HopResult {
+        nic_ips: &HashMap<String, String>,
+    ) -> Vec<AppGwChain> {
         let kind = match rank {
             0 => "exact host",
             1 => "wildcard host",
@@ -719,34 +675,48 @@ impl Gateway {
             None => push_path(&mut groups, &rule.target, "/*"),
         }
 
-        let targets = groups
-            .into_iter()
-            .map(|g| self.build_target(ctx, g.target, &g.paths))
-            .collect::<Vec<_>>();
-
-        let redirect_only = !targets.is_empty() && targets.iter().all(|t| t.redirect);
-        let mut status = if redirect_only {
-            "Redirect".to_owned()
-        } else if targets.is_empty() {
-            "No Backend Configured".to_owned()
-        } else {
-            "Matched".to_owned()
+        let status = |base: &str| {
+            Some(if notes.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base} ({})", notes.join("; "))
+            })
         };
-        if !notes.is_empty() {
-            status = format!("{status} ({})", notes.join("; "));
-        }
-
-        HopResult {
-            status,
+        let template = AppGwChain {
             listener: Some(listener_desc),
             rule: Some(rule_desc),
-            targets,
+            ..AppGwChain::default()
+        };
+        if groups.is_empty() {
+            return vec![AppGwChain {
+                status: status("No Backend Configured"),
+                ..template
+            }];
         }
+        let matched = status("Matched");
+        groups
+            .into_iter()
+            .map(|g| {
+                let chain = AppGwChain {
+                    path_match: Some(format_paths(&g.paths)),
+                    serves_default: g.paths.iter().any(|p| matches!(*p, "(default)" | "/*")),
+                    status: matched.clone(),
+                    ..template.clone()
+                };
+                self.complete_chain(ctx, g.target, chain, nic_ips)
+            })
+            .collect()
     }
 
-    /// Resolves one target (redirect, or pool + HTTP settings) into its display model.
-    fn build_target(&self, ctx: &HopContext<'_>, target: &Target, paths: &[&str]) -> HopTarget {
-        let path_match = format_paths(paths);
+    /// Fills the backend side of `chain` for one target (redirect, or pool + HTTP settings),
+    /// overriding its status for redirects and empty pools.
+    fn complete_chain(
+        &self,
+        ctx: &HopContext<'_>,
+        target: &Target,
+        mut chain: AppGwChain,
+        nic_ips: &HashMap<String, String>,
+    ) -> AppGwChain {
         if let Some(redirect) = target
             .redirect
             .as_ref()
@@ -758,14 +728,9 @@ impl Gateway {
                 .map(|l| format!("listener '{l}'"))
                 .or_else(|| redirect.target_url.clone())
                 .unwrap_or_else(|| "(unspecified)".to_owned());
-            return HopTarget {
-                path_match,
-                pool: None,
-                settings: Some(format!("Redirect {} -> {dest}", redirect.kind)),
-                backend_host_header: None,
-                members: Vec::new(),
-                redirect: true,
-            };
+            chain.backend_settings = Some(format!("Redirect {} -> {dest}", redirect.kind));
+            chain.status = Some("Redirect".to_owned());
+            return chain;
         }
 
         let pool = target.pool.as_ref().and_then(|id| self.pools.get(id));
@@ -773,12 +738,12 @@ impl Gateway {
             .settings
             .as_ref()
             .and_then(|id| self.settings.get(id));
-        let members = pool.map(|p| p.members.clone()).unwrap_or_default();
+        let members = pool.map_or(&[][..], |p| &p.members);
 
         // Host header the gateway sends to the backend, in precedence order: explicit override in
         // the HTTP settings, the pool member FQDN(s) when "pick from backend address" is on,
         // otherwise the incoming host header is passed through unchanged.
-        let backend_host_header = settings.map(|s| match (&s.host_name, s.pick_from_backend) {
+        chain.backend_host_header = settings.map(|s| match (&s.host_name, s.pick_from_backend) {
             (Some(h), _) => h.clone(),
             (None, true) => {
                 let fqdns: Vec<&str> = members
@@ -796,27 +761,61 @@ impl Gateway {
             }
             (None, false) => ctx.host.to_owned(),
         });
-
-        HopTarget {
-            path_match,
-            pool: pool.map(|p| p.name.clone()),
-            settings: settings.map(|s| {
-                let port = s.port.map(|p| format!(":{p}")).unwrap_or_default();
-                let path = s
-                    .path
-                    .as_deref()
-                    .map(|p| format!(", path override {p}"))
-                    .unwrap_or_default();
-                format!("{} ({}{port}{path})", s.name, s.protocol)
-            }),
-            backend_host_header,
-            members,
-            redirect: false,
+        chain.backend_pool = pool.map(|p| p.name.clone());
+        chain.backend_settings = settings.map(|s| {
+            let port = s.port.map(|p| format!(":{p}")).unwrap_or_default();
+            let path = s
+                .path
+                .as_deref()
+                .map(|p| format!(", path override {p}"))
+                .unwrap_or_default();
+            format!("{} ({}{port}{path})", s.name, s.protocol)
+        });
+        if members.is_empty() {
+            chain.status = Some("No Backend Members".to_owned());
         }
+        add_members(&mut chain, members, nic_ips);
+        chain
     }
 }
 
-/// Gateway paths collected for one distinct [`Target`] while building a hop.
+/// Splits pool members into the chain's FQDNs awaiting DNS, literal IPs and NIC private IPs
+/// (`nic_ips`, keyed by lowercased IP configuration ID), de-duplicated in pool order.
+fn add_members(chain: &mut AppGwChain, members: &[Member], nic_ips: &HashMap<String, String>) {
+    let mut fqdns: Vec<String> = Vec::new();
+    // Hash sets keep de-duplication linear for pools with thousands of members.
+    let mut seen_fqdns: HashSet<&str> = HashSet::new();
+    let mut seen_ips: HashSet<&str> = HashSet::new();
+    for member in members {
+        match member {
+            Member::Ip(ip) => {
+                if seen_ips.insert(ip) {
+                    chain.static_ips.push(ip.clone());
+                }
+            }
+            Member::Fqdn(f) => {
+                if seen_fqdns.insert(f) {
+                    fqdns.push(f.clone());
+                }
+            }
+            Member::NicConfig(id, label) => match nic_ips.get(id) {
+                Some(ip) => {
+                    if seen_ips.insert(ip) {
+                        chain.static_ips.push(ip.clone());
+                    }
+                    chain.static_detail.push(format!("{label} -> {ip}"));
+                }
+                None => chain
+                    .static_detail
+                    .push(format!("{label} -> (unresolved NIC IP)")),
+            },
+        }
+    }
+    chain.backend_fqdn = (!fqdns.is_empty()).then(|| fqdns.join(", "));
+    chain.pending_fqdns = fqdns;
+}
+
+/// Gateway paths collected for one distinct [`Target`] while expanding a rule.
 struct PathGroup<'g> {
     /// The shared target.
     target: &'g Target,
@@ -877,46 +876,6 @@ struct HopContext<'a> {
     fd_patterns: Option<Vec<PathSpec>>,
 }
 
-/// One backend target of a hop (one distinct pool/settings/redirect with the paths reaching it).
-struct HopTarget {
-    /// Gateway paths that reach this target (`(default)` marks the path-map default).
-    path_match: String,
-    /// Backend pool name (`None` for redirects or unresolved references).
-    pool: Option<String>,
-    /// `name (Https:443, path override /x)` or `Redirect <kind> -> <destination>`.
-    settings: Option<String>,
-    /// Host header sent to the backend, when determinable.
-    backend_host_header: Option<String>,
-    /// Pool members (empty for redirects).
-    members: Vec<Member>,
-    /// `true` when the target is a redirect configuration.
-    redirect: bool,
-}
-
-/// Outcome of replaying a request against one winning listener (or a failed match).
-struct HopResult {
-    /// `Matched`, `Redirect`, `No Listener Match (...)`, ... possibly with notes in parentheses.
-    status: String,
-    /// `name (HTTPS:443, exact host)`; `None` when no listener matched.
-    listener: Option<String>,
-    /// `name (PathBasedRouting, priority 100)`; `None` when no listener matched.
-    rule: Option<String>,
-    /// Backend targets; empty when nothing could be resolved.
-    targets: Vec<HopTarget>,
-}
-
-impl HopResult {
-    /// A hop for which no listener/rule could be selected.
-    fn unmatched(status: String) -> Self {
-        Self {
-            status,
-            listener: None,
-            rule: None,
-            targets: Vec::new(),
-        }
-    }
-}
-
 /// `*` / `?` glob match, case-insensitive.
 ///
 /// This runs for every listener host of every replay, so ASCII input (host names are normally
@@ -967,8 +926,8 @@ fn glob_match_units<T: Copy + PartialEq + From<u8>>(p: &[T], t: &[T], fold: fn(T
 
 /// Specificity rank (0 exact, 1 wildcard, 2 basic) of the best listener host matching `host`.
 /// A basic listener (no host names) accepts everything, with the lowest specificity. When the
-/// Front Door domain is itself a wildcard it is also tested as a pattern against the listener
-/// hosts (e.g. `*.contoso.com` reaches listener `www.contoso.com`).
+/// host header is itself a wildcard it is also tested as a pattern against the listener hosts
+/// (e.g. `*.contoso.com` reaches listener `www.contoso.com`).
 fn host_rank(listener_hosts: &[String], host: &str) -> Option<u8> {
     if listener_hosts.is_empty() {
         return Some(2);
@@ -977,26 +936,8 @@ fn host_rank(listener_hosts: &[String], host: &str) -> Option<u8> {
     listener_hosts
         .iter()
         .filter(|lp| glob_match(lp, host) || (host_is_wild && glob_match(host, lp)))
-        .map(|lp| if lp.contains(['*', '?']) { 1 } else { 0 })
+        .map(|lp| u8::from(lp.contains(['*', '?'])))
         .min()
-}
-
-/// Lowercases, trims and anchors a path with a leading `/`.
-fn normalize_path(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with('/') {
-        lower
-    } else {
-        format!("/{lower}")
-    }
-}
-
-/// Splits a normalized path at its first wildcard: (prefix without trailing `/`, had wildcard).
-fn split_wildcard(path: &str) -> (String, bool) {
-    match path.find(['*', '?']) {
-        Some(i) => (path[..i].trim_end_matches('/').to_owned(), true),
-        None => (path.trim_end_matches('/').to_owned(), false),
-    }
 }
 
 /// Lenient overlap test between Front Door route patterns and one gateway path (false positives
@@ -1018,25 +959,16 @@ fn paths_overlap(fd_patterns: &[PathSpec], gw_path: &PathSpec) -> bool {
         })
 }
 
-/// ASCII case-insensitive substring test without allocating a lowercase copy.
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
 /// Returns the Front Door `patterns` text when route-path filtering applies to `row`, else `None`.
 ///
 /// Filtering is disabled whenever the request path reaching the gateway may differ from the
-/// route pattern: an `originPath` prefix or a URL rewrite rule changes it, so every gateway path
-/// must then be kept.
+/// route pattern: an `originPath` prefix or a URL rewrite (as noted in the rule condition text)
+/// changes it, so every gateway path must then be kept.
 fn fd_filter_input(row: &FrontDoorRouteRecord) -> Option<&str> {
     let has_rewrite = row
         .rule_condition
         .as_deref()
-        .is_some_and(|c| contains_ignore_ascii_case(c, "rewrite"));
+        .is_some_and(|c| c.to_ascii_lowercase().contains("rewrite"));
     (row.origin_path.is_none() && !has_rewrite).then_some(row.patterns.as_str())
 }
 
@@ -1061,15 +993,12 @@ fn parse_fd_patterns(patterns: &str) -> Option<Vec<PathSpec>> {
 type GatewayMap = HashMap<String, Result<Gateway, String>>;
 
 /// Expands Front Door rows whose origin IP is an Application Gateway public frontend into one row
-/// per reachable backend pool. Rows for other origins are returned unchanged.
+/// per reachable backend target. Rows for other origins are returned unchanged.
 pub async fn attach_app_gateway_chains(
     ctx: &EnumerationContext,
     index: &AppGwFrontendIndex,
     routes: Vec<FrontDoorRouteRecord>,
 ) -> Vec<FrontDoorRouteRecord> {
-    if index.is_empty() || routes.is_empty() {
-        return routes;
-    }
     let started = Instant::now();
 
     // Phase 1: which rows point at a gateway? An origin can resolve to several IPs
@@ -1081,22 +1010,20 @@ pub async fn attach_app_gateway_chains(
                 .as_deref()
                 .into_iter()
                 .flat_map(|ips| ips.split(','))
-                .find_map(|ip| index.lookup(ip))
+                .find_map(|ip| index.by_public_ip.get(ip.trim()))
         })
         .collect();
 
-    let mut gateway_ids: Vec<String> = matches.iter().flatten().map(|g| g.id.clone()).collect();
-    gateway_ids.sort_unstable();
-    gateway_ids.dedup();
+    let gateway_ids: BTreeSet<&str> = matches.iter().flatten().map(|g| g.id.as_str()).collect();
     if gateway_ids.is_empty() {
         return routes;
     }
 
     // Phase 2: read every distinct gateway once; parsing happens inside the task so it also
     // runs off the calling task.
-    let fetches = gateway_ids.iter().map(|id| {
+    let fetches = gateway_ids.iter().map(|&id| {
         let client = Arc::clone(&ctx.client);
-        let id = id.clone();
+        let id = id.to_owned();
         async move {
             let path = format!("{id}?api-version={APPGW_API_VERSION}");
             let parsed = client
@@ -1135,7 +1062,7 @@ pub async fn attach_app_gateway_chains(
 }
 
 /// Counters describing one [`expand_routes`] run.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 struct ExpandStats {
     /// Rows whose origin is a gateway frontend (attempted expansion).
     expanded_origins: usize,
@@ -1144,7 +1071,7 @@ struct ExpandStats {
 }
 
 /// Everything that determines a gateway replay result. Rows with an equal key are guaranteed to
-/// produce the same gateway hops, so the result is computed once and reused.
+/// produce the same chain templates, so the result is computed once and reused.
 ///
 /// `frontend_id` also identifies the gateway (it is a child resource ID of it), so the gateway
 /// does not need a separate key component.
@@ -1202,10 +1129,14 @@ fn expand_routes(
                     _ => "not fetched",
                 };
                 let mut row = route;
-                row.appgw = AppGwChain {
-                    status: Some(format!("Gateway Details Unavailable ({reason})")),
-                    ..stamp(&AppGwChain::default(), gw_ref, &host_sent)
-                };
+                row.appgw = stamp(
+                    &AppGwChain {
+                        status: Some(format!("Gateway Details Unavailable ({reason})")),
+                        ..AppGwChain::default()
+                    },
+                    gw_ref,
+                    &host_sent,
+                );
                 out.push(row);
                 continue;
             }
@@ -1227,7 +1158,7 @@ fn expand_routes(
                 https_port: k.https_port,
                 fd_patterns: k.patterns.as_deref().and_then(parse_fd_patterns),
             };
-            chain_templates(&gateway.resolve(&hop_ctx), nic_ips)
+            gateway.resolve(&hop_ctx, nic_ips)
         });
 
         // One output row per chain; the last one takes ownership of the source row so only
@@ -1256,90 +1187,8 @@ fn stamp(template: &AppGwChain, gw_ref: &GatewayRef, host_sent: &str) -> AppGwCh
     }
 }
 
-/// One chain template per backend target of every hop (or one for a hop without targets), in the
-/// order the rows are emitted. Templates carry everything except the gateway name/id and the
-/// host header sent, which depend on the individual Front Door row ([`stamp`]).
-fn chain_templates(hops: &[HopResult], nic_ips: &HashMap<String, String>) -> Vec<AppGwChain> {
-    let mut chains = Vec::new();
-    for hop in hops {
-        if hop.targets.is_empty() {
-            chains.push(AppGwChain {
-                listener: hop.listener.clone(),
-                rule: hop.rule.clone(),
-                status: Some(hop.status.clone()),
-                ..AppGwChain::default()
-            });
-        } else {
-            chains.extend(
-                hop.targets
-                    .iter()
-                    .map(|target| target_chain(hop, target, nic_ips)),
-            );
-        }
-    }
-    chains
-}
-
-/// Builds the chain for one backend target: splits its members into FQDNs awaiting DNS, literal
-/// IPs and NIC private IPs (`nic_ips`, keyed by lowercased IP configuration ID).
-fn target_chain(
-    hop: &HopResult,
-    target: &HopTarget,
-    nic_ips: &HashMap<String, String>,
-) -> AppGwChain {
-    let mut fqdns: Vec<String> = Vec::new();
-    let mut static_ips: Vec<String> = Vec::new();
-    let mut static_detail: Vec<String> = Vec::new();
-    // Hash sets keep de-duplication linear for pools with thousands of members.
-    let mut seen_fqdns: HashSet<&str> = HashSet::new();
-    let mut seen_ips: HashSet<&str> = HashSet::new();
-    for member in &target.members {
-        match member {
-            Member::Ip(ip) => {
-                if seen_ips.insert(ip) {
-                    static_ips.push(ip.clone());
-                }
-            }
-            Member::Fqdn(f) => {
-                if seen_fqdns.insert(f) {
-                    fqdns.push(f.clone());
-                }
-            }
-            Member::NicConfig(id, label) => match nic_ips.get(id) {
-                Some(ip) => {
-                    if seen_ips.insert(ip) {
-                        static_ips.push(ip.clone());
-                    }
-                    static_detail.push(format!("{label} -> {ip}"));
-                }
-                None => static_detail.push(format!("{label} -> (unresolved NIC IP)")),
-            },
-        }
-    }
-
-    AppGwChain {
-        listener: hop.listener.clone(),
-        rule: hop.rule.clone(),
-        path_match: Some(target.path_match.clone()),
-        backend_pool: target.pool.clone(),
-        backend_settings: target.settings.clone(),
-        backend_host_header: target.backend_host_header.clone(),
-        backend_fqdn: (!fqdns.is_empty()).then(|| fqdns.join(", ")),
-        status: Some(if target.redirect {
-            "Redirect".to_owned()
-        } else if target.members.is_empty() {
-            "No Backend Members".to_owned()
-        } else {
-            hop.status.clone()
-        }),
-        pending_fqdns: fqdns,
-        static_ips,
-        static_detail,
-        ..AppGwChain::default()
-    }
-}
-
-/// Appends `value` unless already present (lists stay tiny, so a linear scan is cheapest).
+/// Appends `value` unless already present. A linear scan is enough: only the few IPs that FQDN
+/// members resolve to go through here.
 fn push_unique(list: &mut Vec<String>, value: String) {
     if !list.contains(&value) {
         list.push(value);
@@ -1407,11 +1256,7 @@ async fn fetch_nic_private_ips(
     nic_ids.sort_unstable();
 
     let queries = nic_ids.chunks(NIC_LOOKUP_CHUNK).map(|chunk| {
-        let quoted = chunk
-            .iter()
-            .map(|id| format!("'{}'", id.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let quoted = resource_graph::quoted_list(chunk);
         let kql = format!(
             "resources | where type =~ 'microsoft.network/networkinterfaces' and id in~ ({quoted}) | mv-expand ipc = properties.ipConfigurations | project ipcId = tolower(tostring(ipc.id)), ip = tostring(ipc.properties.privateIPAddress)"
         );
@@ -1451,13 +1296,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// ARM ID of the sample gateway.
     const GW: &str =
         "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/applicationGateways/gw";
 
+    /// ARM `SubResource` reference to a child of the sample gateway.
     fn id(kind: &str, name: &str) -> Value {
         json!({ "id": format!("{GW}/{kind}/{name}") })
     }
 
+    /// A gateway with exact, basic and HTTP-redirect listeners and a URL path map.
     fn sample_gateway() -> Gateway {
         let v = json!({ "properties": {
             "frontendPorts": [
@@ -1545,7 +1393,7 @@ mod tests {
     fn path_based_gateway() -> Gateway {
         let mut gw = sample_gateway();
         gw.rules
-            .iter_mut()
+            .values_mut()
             .find(|r| r.name == "catchall-rule")
             .unwrap()
             .priority = Some(500);
@@ -1555,48 +1403,67 @@ mod tests {
     #[test]
     fn lowest_priority_number_wins_over_exact_host_specificity() {
         let fe = frontend_id();
-        let hops = sample_gateway().resolve(&ctx("www.contoso.com", &fe, None));
+        let chains = sample_gateway().resolve(&ctx("www.contoso.com", &fe, None), &HashMap::new());
         // catchall has priority 10 (< 100) so v2 precedence selects the basic listener first.
-        assert_eq!(hops.len(), 1);
-        assert!(hops[0].listener.as_deref().unwrap().starts_with("catchall"));
+        assert_eq!(chains.len(), 1);
+        assert!(
+            chains[0]
+                .listener
+                .as_deref()
+                .unwrap()
+                .starts_with("catchall")
+        );
+        // A basic rule has no paths, yet it serves every one of them.
+        assert_eq!(chains[0].path_match.as_deref(), Some("/*"));
+        assert!(chains[0].serves_default);
     }
 
     #[test]
     fn path_groups_collapse_by_pool_and_default_is_labelled() {
         let fe = frontend_id();
-        let hops = path_based_gateway().resolve(&ctx("www.contoso.com", &fe, None));
-        let hop = &hops[0];
+        let chains =
+            path_based_gateway().resolve(&ctx("www.contoso.com", &fe, None), &HashMap::new());
         assert!(
-            hop.listener
+            chains[0]
+                .listener
                 .as_deref()
                 .unwrap()
                 .starts_with("www (HTTPS:443, exact host)")
         );
-        let pools: Vec<(&str, &str)> = hop
-            .targets
+        let pools: Vec<(&str, &str)> = chains
             .iter()
-            .map(|t| (t.pool.as_deref().unwrap(), t.path_match.as_str()))
+            .map(|c| {
+                (
+                    c.backend_pool.as_deref().unwrap(),
+                    c.path_match.as_deref().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
             pools,
             vec![("api", "/api/*, /v2/*"), ("web", "/img/*, (default)")]
         );
-        let api = &hop.targets[0];
-        assert_eq!(api.backend_host_header.as_deref(), Some("api.contoso.net"));
         assert_eq!(
-            hop.targets[1].backend_host_header.as_deref(),
+            chains[0].backend_host_header.as_deref(),
+            Some("api.contoso.net")
+        );
+        assert_eq!(
+            chains[1].backend_host_header.as_deref(),
             Some("www.contoso.com")
         );
+        assert!(!chains[0].serves_default && chains[1].serves_default);
     }
 
     #[test]
     fn front_door_patterns_filter_path_rules_but_keep_default() {
         let fe = frontend_id();
-        let hops = path_based_gateway().resolve(&ctx("www.contoso.com", &fe, Some("/img/*")));
-        let pools: Vec<&str> = hops[0]
-            .targets
+        let chains = path_based_gateway().resolve(
+            &ctx("www.contoso.com", &fe, Some("/img/*")),
+            &HashMap::new(),
+        );
+        let pools: Vec<&str> = chains
             .iter()
-            .map(|t| t.pool.as_deref().unwrap())
+            .map(|c| c.backend_pool.as_deref().unwrap())
             .collect();
         assert_eq!(pools, vec!["web"]);
     }
@@ -1606,9 +1473,15 @@ mod tests {
         let fe = frontend_id();
         let mut gw = sample_gateway();
         gw.listeners.retain(|l| l.name != "catchall");
-        let hops = gw.resolve(&ctx("other.example.org", &fe, None));
-        assert_eq!(hops.len(), 1);
-        assert!(hops[0].status.starts_with("No Listener Match"));
+        let chains = gw.resolve(&ctx("other.example.org", &fe, None), &HashMap::new());
+        assert_eq!(chains.len(), 1);
+        assert!(
+            chains[0]
+                .status
+                .as_deref()
+                .unwrap()
+                .starts_with("No Listener Match")
+        );
     }
 
     #[test]
@@ -1616,10 +1489,10 @@ mod tests {
         let fe = frontend_id();
         let mut gw = sample_gateway();
         gw.listeners.retain(|l| l.name == "www-http");
-        let hops = gw.resolve(&ctx("www.contoso.com", &fe, None));
-        assert_eq!(hops[0].status.split(' ').next(), Some("Redirect"));
+        let chains = gw.resolve(&ctx("www.contoso.com", &fe, None), &HashMap::new());
+        assert_eq!(chains[0].status.as_deref(), Some("Redirect"));
         assert_eq!(
-            hops[0].targets[0].settings.as_deref(),
+            chains[0].backend_settings.as_deref(),
             Some("Redirect Permanent -> listener 'www'")
         );
     }
@@ -1648,8 +1521,6 @@ mod tests {
         assert!(overlap("/img/*", "/img*"));
         assert!(!overlap("/api/*", "/img/*"));
         assert!(overlap("/index.html", "/index.html"));
-        assert!(contains_ignore_ascii_case("Url ReWrite 'x'", "rewrite"));
-        assert!(!contains_ignore_ascii_case("rewr", "rewrite"));
     }
 
     #[test]
@@ -1670,36 +1541,18 @@ mod tests {
         );
     }
 
+    /// A routed Front Door row with the inputs that drive gateway replay.
     fn route(fqdn: &str, host_header: Option<&str>, patterns: &str) -> FrontDoorRouteRecord {
         FrontDoorRouteRecord {
-            subscription_id: "s".to_owned(),
-            subscription_name: None,
-            resource_group: "rg".to_owned(),
-            front_door_name: "fd".to_owned(),
-            sku: "Premium_AzureFrontDoor".to_owned(),
-            endpoint_name: None,
             fqdn: fqdn.to_owned(),
-            fqdn_type: "Custom Domain".to_owned(),
             patterns: patterns.to_owned(),
-            accepted_protocols: "HTTPS".to_owned(),
-            route: "r".to_owned(),
-            origin_routing: "Default (Route)".to_owned(),
-            rule_condition: None,
-            origin_group: None,
-            origin_path: None,
-            origin_fqdn: None,
             origin_host_header: host_header.map(str::to_owned),
             origin_ip: Some("198.51.100.7".to_owned()),
-            origin_resolution_status: "Resolved".to_owned(),
-            resolved_at_utc: None,
-            state: "Active".to_owned(),
-            raw_origin_target: None,
-            private_link_note: None,
-            appgw: AppGwChain::default(),
+            ..crate::model::test_support::front_door_row()
         }
     }
 
-    /// Replays one row without any memoization, as the pre-optimization code did.
+    /// Replays one row without any memoization: the reference result for [`expand_routes`].
     fn expand_uncached(
         row: &FrontDoorRouteRecord,
         gw_ref: &GatewayRef,
@@ -1716,8 +1569,7 @@ mod tests {
             https_port: row.appgw.origin_https_port,
             fd_patterns: fd_filter_input(row).and_then(parse_fd_patterns),
         };
-        let nic_ips = HashMap::new();
-        chain_templates(&gw.resolve(&hop_ctx), &nic_ips)
+        gw.resolve(&hop_ctx, &HashMap::new())
             .iter()
             .map(|t| {
                 let mut r = row.clone();
@@ -1773,10 +1625,11 @@ mod tests {
             Some(&gw_ref),
         ];
 
+        let reference = path_based_gateway();
         let mut expected = Vec::new();
         for (row, m) in rows.iter().zip(&matches) {
             match m {
-                Some(g) => expected.extend(expand_uncached(row, g, parsed_gateway(&gateways))),
+                Some(g) => expected.extend(expand_uncached(row, g, &reference)),
                 None => expected.push(row.clone()),
             }
         }
@@ -1803,9 +1656,5 @@ mod tests {
         );
         assert_eq!(out[0].appgw.gateway_name.as_deref(), Some("other"));
         assert_eq!(stats.distinct_replays, 0);
-    }
-
-    fn parsed_gateway(gateways: &GatewayMap) -> &Gateway {
-        gateways.get(GW).unwrap().as_ref().unwrap()
     }
 }

@@ -3,7 +3,7 @@
 //! Note: `///` doc comments on [`Args`] fields and the [`Args`] struct itself are used by `clap` as
 //! the `--help` text, so implementation notes in this file use plain `//` comments instead.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
@@ -18,8 +18,8 @@ pub enum OutputFormat {
     Csv,
 }
 
-// Every numeric knob uses `NonZeroUsize` so `0` is rejected at parse time instead of producing a
-// zero-permit semaphore or a zero rate limit later (which would hang the run). The defaults favour
+// Every numeric knob uses a `NonZero` type so `0` is rejected at parse time instead of producing a
+// zero-permit semaphore, a zero rate limit or an instant timeout later. The defaults favour
 // throughput on large tenants and can be lowered if Azure throttles or a resolver pushes back.
 
 /// Fast Azure tenant-wide inventory of public IP and FQDN exposure.
@@ -38,32 +38,27 @@ pub struct Args {
     #[arg(short = 'p', long, default_value = "64")]
     pub concurrency: NonZeroUsize,
 
-    /// Maximum number of concurrent TLS:443 probes
+    /// Maximum number of concurrent TLS / TCP probes (also the concurrency of origin and backend
+    /// DNS lookups)
     #[arg(long, default_value = "256")]
     pub tls_concurrency: NonZeroUsize,
 
-    /// Maximum DNS lookups per second for TLS, Front Door origin and backend DNS (each lookup is a
-    /// single IPv4 `A` query on the wire)
+    /// Maximum DNS lookups per second, shared by TLS, Front Door origin, backend and reverse
+    /// lookups (forward lookups ask for IPv4 `A` records first)
     #[arg(long, default_value = "150")]
     pub dns_qps: NonZeroUsize,
 
-    /// Timeout in milliseconds for each TLS:443 connect + handshake
+    /// Timeout in milliseconds for each probe (TCP connect, plus TLS handshake on TLS ports)
     #[arg(long, default_value = "4000")]
-    pub tls_timeout_ms: u64,
+    pub tls_timeout_ms: NonZeroU64,
 
-    /// Skip TLS:443 probing (enumerate Azure control-plane exposure only)
+    /// Skip TLS / TCP probing (enumerate Azure control-plane exposure only)
     #[arg(long)]
     pub skip_tls: bool,
 
     /// Skip DNS resolution of Azure Front Door origin hostnames
     #[arg(long)]
     pub skip_origin_dns: bool,
-
-    /// Also query Application Gateway backend health for the gateways behind Front Door (needs the
-    /// `Microsoft.Network/applicationGateways/backendhealth/action` permission, e.g. Network
-    /// Contributor; Reader is not enough)
-    #[arg(long)]
-    pub backend_health: bool,
 
     /// Output format (`excel`/`xlsx` or `csv`; defaults to `excel`, or inferred from `-f` extension)
     #[arg(short = 'o', long, value_enum)]

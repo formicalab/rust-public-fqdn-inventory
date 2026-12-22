@@ -32,16 +32,18 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::azure::resource_graph;
-use crate::enumerators::EnumerationContext;
+use crate::enumerators::appgw_chain::{
+    frontend_ports, listener_hosts, public_frontend_ids, ref_id,
+};
 use crate::enumerators::dns::DnsIndex;
 use crate::enumerators::firewall::NsgIndex;
 use crate::enumerators::front_door::FrontDoorOriginIndex;
 use crate::enumerators::paas::TrafficManagerIndex;
 use crate::enumerators::public_ip::{PublicIpData, PublicIpInfo};
+use crate::enumerators::{EnumerationContext, json_items as array, properties_of as props};
 use crate::error::Result;
 use crate::model::{
-    EndpointKind, ExposureCategory, ExposureRecord, format_resource_kind, normalize_fqdn,
-    normalize_resource_id,
+    EndpointKind, ExposureCategory, ExposureRecord, format_resource_kind, normalize_resource_id,
 };
 
 /// Resource Graph query returning every Application Gateway with just the sub-objects the
@@ -55,9 +57,7 @@ resources
     name,
     type,
     subscriptionId,
-    tenantId,
     resourceGroup,
-    location,
     properties = pack(
         'operationalState', properties.operationalState,
         'sku', properties.sku,
@@ -72,14 +72,17 @@ resources
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppGatewayRow {
+    /// Gateway ARM resource ID.
     id: String,
+    /// Gateway name.
     name: String,
+    /// ARM resource type, as reported by Resource Graph.
     #[serde(rename = "type")]
     resource_type: String,
+    /// Owning subscription ID.
     subscription_id: String,
-    tenant_id: Option<String>,
+    /// Owning resource group.
     resource_group: String,
-    location: Option<String>,
     /// Raw ARM sub-objects selected by the query (`frontendIPConfigurations`, `httpListeners`, ...).
     #[serde(default)]
     properties: Value,
@@ -108,25 +111,43 @@ struct ResolvedAppGwFqdn {
     /// Public IP address the FQDN maps to.
     public_ip: String,
     /// Listener ports serving this FQDN; empty means "use all public listener ports".
-    ports: BTreeSet<u64>,
+    ports: BTreeSet<u16>,
 }
 
-/// Registers `fqdn` (first source wins) as discovered through the Public IP `pip`, inheriting all
-/// public listener `ports`. `detail` is only evaluated when the FQDN is new.
-fn add_pip_fqdn(
-    resolved: &mut HashMap<String, ResolvedAppGwFqdn>,
+/// Registers `fqdn` (first source wins) as served on the Public IP `pip` with the initial
+/// `ports`, and returns its entry. `detail` is only evaluated when the FQDN is new.
+fn add_fqdn<'r>(
+    resolved: &'r mut HashMap<String, ResolvedAppGwFqdn>,
     fqdn: String,
     source: &'static str,
     pip: &PublicIpInfo,
-    ports: &BTreeSet<u64>,
+    ports: &BTreeSet<u16>,
     detail: impl FnOnce() -> String,
-) {
+) -> &'r mut ResolvedAppGwFqdn {
     resolved.entry(fqdn).or_insert_with(|| ResolvedAppGwFqdn {
         source,
         detail: detail(),
         public_ip: pip.ip_address.clone(),
         ports: ports.clone(),
-    });
+    })
+}
+
+/// Azure DNS names (with their source tag) that lead to `pip`: `A`/`AAAA` records for its
+/// address, then Alias records for the resource, each followed by their CNAME aliases.
+fn dns_names_for_pip(
+    dns: &DnsIndex,
+    pip: &PublicIpInfo,
+) -> impl Iterator<Item = (String, &'static str)> {
+    dns.fqdns_for_ip(&pip.ip_address)
+        .into_iter()
+        .chain(dns.fqdns_for_resource_id(&pip.id))
+}
+
+/// Subnet IDs of the gateway's IP configurations (where its instances live).
+fn subnet_ids(gateway_props: &Value) -> impl Iterator<Item = &str> {
+    array(gateway_props, "gatewayIPConfigurations")
+        .iter()
+        .filter_map(|gip| gip.pointer("/properties/subnet/id").and_then(Value::as_str))
 }
 
 /// Fetches Application Gateway rows via Resource Graph.
@@ -152,30 +173,12 @@ pub fn collect_needed_nsg_ids(
         let Some(props) = val.get("properties") else {
             continue;
         };
-        let has_public_fe = props
-            .get("frontendIPConfigurations")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|fe| {
-                    fe.pointer("/properties/publicIPAddress/id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                })
-            });
-        if !has_public_fe {
+        if public_frontend_ids(props).all(|(_, pip_id)| pip_id.is_empty()) {
             continue;
         }
-        if let Some(gw_ips) = props
-            .get("gatewayIPConfigurations")
-            .and_then(Value::as_array)
-        {
-            for gip in gw_ips {
-                if let Some(subnet_id) =
-                    gip.pointer("/properties/subnet/id").and_then(Value::as_str)
-                    && let Some(nsg_id) = subnet_to_nsg.get(&normalize_resource_id(subnet_id))
-                {
-                    out.insert(nsg_id.clone());
-                }
+        for subnet_id in subnet_ids(props) {
+            if let Some(nsg_id) = subnet_to_nsg.get(&normalize_resource_id(subnet_id)) {
+                out.insert(nsg_id.clone());
             }
         }
     }
@@ -214,31 +217,13 @@ pub fn process_app_gateways(
         // Map public frontendIPConfiguration IDs -> PublicIpInfo. Every referenced Public IP is
         // claimed even if the gateway ends up excluded below.
         let mut public_frontends: PublicFrontends<'_> = Vec::new();
-        if let Some(frontends) = row
-            .properties
-            .get("frontendIPConfigurations")
-            .and_then(Value::as_array)
-        {
-            for fe in frontends {
-                let fe_id = fe
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(normalize_resource_id);
-                let pip_id = fe
-                    .pointer("/properties/publicIPAddress/id")
-                    .and_then(Value::as_str)
-                    .map(normalize_resource_id);
-
-                if let Some(pid) = pip_id {
-                    if let (Some(fid), Some(pip_info)) = (fe_id, pip_data.by_id.get(&pid)) {
-                        match public_frontends.iter_mut().find(|(id, _)| *id == fid) {
-                            Some(existing) => existing.1 = pip_info,
-                            None => public_frontends.push((fid, pip_info)),
-                        }
-                    }
-                    claimed_pip_ids.insert(pid);
-                }
+        for (frontend_id, pip_id) in public_frontend_ids(&row.properties) {
+            let pip_id = normalize_resource_id(pip_id);
+            if let (Some(frontend_id), Some(pip_info)) = (frontend_id, pip_data.by_id.get(&pip_id))
+            {
+                public_frontends.push((normalize_resource_id(frontend_id), pip_info));
             }
+            claimed_pip_ids.insert(pip_id);
         }
 
         if public_frontends.is_empty() {
@@ -268,7 +253,7 @@ pub fn process_app_gateways(
             continue;
         }
 
-        // Check gateway-level Front Door fronting (Private Link, Public IP, PIP FQDN, or DNS A/Alias FQDN).
+        // Gateway-level fronting: Front Door targets the gateway or one of its public addresses.
         if is_gateway_behind_front_door(&row.id, &public_frontends, dns, front_door_origins) {
             skipped_behind_fd += 1;
             if verbose {
@@ -280,133 +265,79 @@ pub fn process_app_gateways(
             continue;
         }
 
-        // Map frontendPort ID -> port number (e.g. 443, 80, 8443).
-        let mut frontend_ports: HashMap<String, u64> = HashMap::new();
-        if let Some(ports) = row
-            .properties
-            .get("frontendPorts")
-            .and_then(Value::as_array)
-        {
-            for fp in ports {
-                if let (Some(fp_id), Some(port)) = (
-                    fp.get("id").and_then(Value::as_str),
-                    fp.pointer("/properties/port").and_then(Value::as_u64),
-                ) {
-                    frontend_ports.insert(normalize_resource_id(fp_id), port);
-                }
-            }
-        }
+        let ports_by_id = frontend_ports(&row.properties);
 
         // Extract listener hostnames bound to public frontend IP configurations.
         let mut resolved_fqdns: HashMap<String, ResolvedAppGwFqdn> = HashMap::new();
-        let mut all_public_listener_ports: BTreeSet<u64> = BTreeSet::new();
+        let mut all_public_listener_ports: BTreeSet<u16> = BTreeSet::new();
         let mut public_listener_count = 0usize;
         let mut excluded_listener_hosts = 0usize;
         let mut kept_listener_hosts = 0usize;
 
-        if let Some(listeners) = row
-            .properties
-            .get("httpListeners")
-            .and_then(Value::as_array)
-        {
-            for listener in listeners {
-                let props = listener.get("properties").unwrap_or(listener);
-                let fe_id = props
-                    .get("frontendIPConfiguration")
-                    .and_then(|f| f.get("id"))
-                    .and_then(Value::as_str)
-                    .map(normalize_resource_id);
+        for listener in array(&row.properties, "httpListeners") {
+            let listener_props = props(listener);
+            // Listeners bound to a private frontend IP configuration are skipped.
+            let Some(fe_id) = ref_id(listener_props, "frontendIPConfiguration") else {
+                continue;
+            };
+            let Some(&(_, pip_info)) = public_frontends.iter().find(|(id, _)| *id == fe_id) else {
+                continue;
+            };
 
-                let Some(fe_id) = fe_id else {
-                    continue;
-                };
-                let Some((_, pip_info)) = public_frontends.iter().find(|(id, _)| *id == fe_id)
-                else {
-                    // Listener is bound to a private frontend IP configuration.
-                    continue;
-                };
+            public_listener_count += 1;
 
-                public_listener_count += 1;
+            let listener_port =
+                ref_id(listener_props, "frontendPort").and_then(|id| ports_by_id.get(&id).copied());
+            all_public_listener_ports.extend(listener_port);
 
-                let listener_port = props
-                    .pointer("/frontendPort/id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| frontend_ports.get(&normalize_resource_id(id)).copied());
-                if let Some(p) = listener_port {
-                    all_public_listener_ports.insert(p);
-                }
+            let listener_name = listener
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("listener");
 
-                let listener_name = listener
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("listener");
-
-                // Single-site listeners use `hostName`, multi-site ones `hostNames`; a listener
-                // with neither is a "basic" listener that accepts any host (covered by DNS/PIP
-                // enrichment below).
-                let mut listener_hosts = Vec::new();
-                if let Some(single) = props.get("hostName").and_then(Value::as_str)
-                    && let Some(norm) = normalize_fqdn(single)
+            // A "basic" listener has no host names; DNS/PIP enrichment below covers it.
+            for host in listener_hosts(listener_props) {
+                // Hosts Front Door already exposes are reported by the Front Door enumerator.
+                if front_door_origins.targets_host(&host) || front_door_origins.exposes_fqdn(&host)
                 {
-                    listener_hosts.push(norm);
-                }
-                if let Some(multi) = props.get("hostNames").and_then(Value::as_array) {
-                    listener_hosts.extend(
-                        multi
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .filter_map(normalize_fqdn),
-                    );
-                }
-
-                for host in listener_hosts {
-                    // Hosts Front Door already exposes are reported by the Front Door enumerator.
-                    if front_door_origins.targets_host(&host)
-                        || front_door_origins.exposes_fqdn(&host)
-                    {
-                        excluded_listener_hosts += 1;
-                        if verbose {
-                            eprintln!(
-                                "[app_gateway] Excluding listener host '{host}' on '{}' — fronted by Azure Front Door",
-                                row.name
-                            );
-                        }
-                        continue;
+                    excluded_listener_hosts += 1;
+                    if verbose {
+                        eprintln!(
+                            "[app_gateway] Excluding listener host '{host}' on '{}' — fronted by Azure Front Door",
+                            row.name
+                        );
                     }
+                    continue;
+                }
 
-                    kept_listener_hosts += 1;
-                    let entry =
-                        resolved_fqdns
-                            .entry(host.clone())
-                            .or_insert_with(|| ResolvedAppGwFqdn {
-                                source: "appgw_listener",
-                                detail: format!("listener={listener_name}"),
-                                public_ip: pip_info.ip_address.clone(),
-                                ports: BTreeSet::new(),
-                            });
-                    if let Some(p) = listener_port {
-                        entry.ports.insert(p);
-                    }
+                kept_listener_hosts += 1;
+                // Listener names start with no ports and collect those of every listener
+                // serving them.
+                add_fqdn(
+                    &mut resolved_fqdns,
+                    host.clone(),
+                    "appgw_listener",
+                    pip_info,
+                    &BTreeSet::new(),
+                    || format!("listener={listener_name}"),
+                )
+                .ports
+                .extend(listener_port);
 
-                    // Azure DNS CNAMEs pointing at the listener host are public names of the
-                    // same endpoint.
-                    for alias in dns.cname_aliases_for(&host) {
-                        if !front_door_origins.exposes_fqdn(&alias) {
-                            let alias_entry =
-                                resolved_fqdns
-                                    .entry(alias)
-                                    .or_insert_with(|| ResolvedAppGwFqdn {
-                                        source: "azure_dns_cname",
-                                        detail: format!(
-                                            "listener={listener_name}, cname_to={host}"
-                                        ),
-                                        public_ip: pip_info.ip_address.clone(),
-                                        ports: BTreeSet::new(),
-                                    });
-                            if let Some(p) = listener_port {
-                                alias_entry.ports.insert(p);
-                            }
-                        }
+                // Azure DNS CNAMEs pointing at the listener host are public names of the same
+                // endpoint.
+                for alias in dns.cname_aliases_for(&host) {
+                    if !front_door_origins.exposes_fqdn(&alias) {
+                        add_fqdn(
+                            &mut resolved_fqdns,
+                            alias,
+                            "azure_dns_cname",
+                            pip_info,
+                            &BTreeSet::new(),
+                            || format!("listener={listener_name}, cname_to={host}"),
+                        )
+                        .ports
+                        .extend(listener_port);
                     }
                 }
             }
@@ -433,35 +364,19 @@ pub fn process_app_gateways(
             continue;
         }
 
-        // Enrich from Azure Public DNS (A/AAAA/Alias), Traffic Manager, and Public IP dnsSettings
-        // — especially important for basic (no-hostname) listeners or wildcard listeners!
-        // `or_insert` semantics: names already found through a listener keep that (more
-        // specific) provenance.
-        for (_, pip_info) in &public_frontends {
-            let pip_info = *pip_info;
+        // Add the names that lead to the gateway's Public IP(s) (Azure DNS, Traffic Manager, PIP
+        // dnsSettings), which is all that basic or wildcard listeners have. Names already found
+        // through a listener keep that more specific provenance.
+        for &(_, pip_info) in &public_frontends {
             let pip_detail = || format!("pip={}", pip_info.name);
-            for (fqdn, src) in dns.fqdns_for_ip(&pip_info.ip_address) {
-                if !front_door_origins.targets_host(&fqdn)
-                    && !front_door_origins.exposes_fqdn(&fqdn)
-                {
-                    add_pip_fqdn(
+            // Names Front Door targets as origins already excluded the whole gateway above, so
+            // only names Front Door serves itself are filtered from here on.
+            for (fqdn, source) in dns_names_for_pip(dns, pip_info) {
+                if !front_door_origins.exposes_fqdn(&fqdn) {
+                    add_fqdn(
                         &mut resolved_fqdns,
                         fqdn,
-                        src,
-                        pip_info,
-                        &all_public_listener_ports,
-                        pip_detail,
-                    );
-                }
-            }
-            for (fqdn, src) in dns.fqdns_for_resource_id(&pip_info.id) {
-                if !front_door_origins.targets_host(&fqdn)
-                    && !front_door_origins.exposes_fqdn(&fqdn)
-                {
-                    add_pip_fqdn(
-                        &mut resolved_fqdns,
-                        fqdn,
-                        src,
+                        source,
                         pip_info,
                         &all_public_listener_ports,
                         pip_detail,
@@ -474,7 +389,7 @@ pub fn process_app_gateways(
                 .chain(tm_index.fqdns_for_host(&pip_info.ip_address))
             {
                 if !front_door_origins.exposes_fqdn(&tm_fqdn) {
-                    add_pip_fqdn(
+                    add_fqdn(
                         &mut resolved_fqdns,
                         tm_fqdn,
                         "traffic_manager_endpoint",
@@ -485,12 +400,12 @@ pub fn process_app_gateways(
                 }
             }
 
-            // If explicit listener or Azure DNS FQDNs were found, we already have real custom FQDNs;
-            // still check PIP dnsSettings.fqdn / reverseFqdn if no FQDN has been resolved yet (or CNAMEs to it).
+            // CNAMEs of the PIP's own FQDN always count; that FQDN and the reverse FQDN are only
+            // reported while nothing else has been found.
             if let Some(pip_fqdn) = pip_info.normalized_dns_fqdn() {
                 for alias in dns.cname_aliases_for(&pip_fqdn) {
                     if !front_door_origins.exposes_fqdn(&alias) {
-                        add_pip_fqdn(
+                        add_fqdn(
                             &mut resolved_fqdns,
                             alias,
                             "azure_dns_cname",
@@ -501,7 +416,7 @@ pub fn process_app_gateways(
                     }
                 }
                 if resolved_fqdns.is_empty() {
-                    add_pip_fqdn(
+                    add_fqdn(
                         &mut resolved_fqdns,
                         pip_fqdn,
                         "pip_dns_settings",
@@ -514,7 +429,7 @@ pub fn process_app_gateways(
             if resolved_fqdns.is_empty()
                 && let Some(rev_fqdn) = pip_info.normalized_reverse_fqdn()
             {
-                add_pip_fqdn(
+                add_fqdn(
                     &mut resolved_fqdns,
                     rev_fqdn,
                     "pip_reverse_fqdn",
@@ -532,7 +447,7 @@ pub fn process_app_gateways(
             .or_else(|| row.properties.pointer("/sku/tier"))
             .and_then(Value::as_str);
         let resource_kind = format_resource_kind(&row.resource_type, sku_qualifier);
-        let default_ports_str = format_u64_ports(&all_public_listener_ports);
+        let default_ports_str = format_ports(&all_public_listener_ports);
 
         // All records of a gateway share the same resource identity; only the endpoint columns vary.
         let new_record = |endpoint: String,
@@ -541,7 +456,7 @@ pub fn process_app_gateways(
                           fqdn_source: Option<String>,
                           public_ip: String,
                           port: Option<String>,
-                          details: Option<String>| ExposureRecord {
+                          detail: String| ExposureRecord {
             endpoint,
             endpoint_kind,
             fqdn,
@@ -549,7 +464,6 @@ pub fn process_app_gateways(
             public_ip: Some(public_ip),
             port,
             category: ExposureCategory::PublicApplicationGateway,
-            tenant_id: row.tenant_id.clone(),
             subscription_id: row.subscription_id.clone(),
             subscription_name: sub_name.clone(),
             resource_group: row.resource_group.clone(),
@@ -557,19 +471,17 @@ pub fn process_app_gateways(
             resource_kind: resource_kind.clone(),
             resource_name: row.name.clone(),
             resource_id: row.id.clone(),
-            location: row.location.clone(),
-            details,
+            details: Some(match &op_state_note {
+                Some(state) => format!("{detail}, {state}"),
+                None => detail,
+            }),
             tls: None,
             backed_by_nva_firewall: false,
         };
 
         if !resolved_fqdns.is_empty() {
             for (fqdn, info) in resolved_fqdns {
-                let combined_detail = match op_state_note.as_deref() {
-                    Some(st) => format!("{}, {st}", info.detail),
-                    None => info.detail,
-                };
-                let port_str = format_u64_ports(&info.ports).or_else(|| default_ports_str.clone());
+                let port_str = format_ports(&info.ports).or_else(|| default_ports_str.clone());
                 records.push(new_record(
                     fqdn.clone(),
                     EndpointKind::Fqdn,
@@ -577,18 +489,14 @@ pub fn process_app_gateways(
                     Some(info.source.to_owned()),
                     info.public_ip,
                     port_str,
-                    Some(combined_detail),
+                    info.detail,
                 ));
             }
         } else {
             // Fallback to Public IP(s) ONLY when zero FQDNs could be resolved from any source.
             let mut emitted_ips = HashSet::new();
-            for (_, pip_info) in &public_frontends {
+            for &(_, pip_info) in &public_frontends {
                 if emitted_ips.insert(pip_info.ip_address.as_str()) {
-                    let detail = match op_state_note.as_deref() {
-                        Some(st) => format!("pip={}, no_fqdn_found, {st}", pip_info.name),
-                        None => format!("pip={}, no_fqdn_found", pip_info.name),
-                    };
                     records.push(new_record(
                         pip_info.ip_address.clone(),
                         EndpointKind::PublicIpFallback,
@@ -596,7 +504,7 @@ pub fn process_app_gateways(
                         None,
                         pip_info.ip_address.clone(),
                         default_ports_str.clone(),
-                        Some(detail),
+                        format!("pip={}, no_fqdn_found", pip_info.name),
                     ));
                 }
             }
@@ -617,40 +525,26 @@ pub fn process_app_gateways(
     }
 }
 
-/// Formats ports as `TCP:443, TCP:80` (ascending); `None` when there are none.
-fn format_u64_ports(ports: &BTreeSet<u64>) -> Option<String> {
-    if ports.is_empty() {
-        None
-    } else {
-        Some(
-            ports
-                .iter()
-                .map(|p| format!("TCP:{p}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-    }
+/// Formats ports as `TCP:443, TCP:80` (in set order, i.e. ascending); `None` when there are none.
+fn format_ports(ports: &BTreeSet<u16>) -> Option<String> {
+    (!ports.is_empty()).then(|| {
+        ports
+            .iter()
+            .map(|p| format!("TCP:{p}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 /// `true` when the subnet NSG of any gateway IP configuration does not allow Internet traffic,
 /// i.e. the gateway cannot be reached directly from the Internet (typically it only accepts
 /// Front Door / VNet / specific source ranges).
-fn is_gateway_blocked_by_subnet_nsg(props: &Value, nsg_index: &NsgIndex) -> bool {
-    let Some(gw_ips) = props
-        .get("gatewayIPConfigurations")
-        .and_then(Value::as_array)
-    else {
-        return false;
-    };
-    for gip in gw_ips {
-        if let Some(subnet_id) = gip.pointer("/properties/subnet/id").and_then(Value::as_str)
-            && let Some(nsg_id) = nsg_index.nsg_id_for_subnet(subnet_id)
-            && !nsg_index.nsg_allows_internet(nsg_id, true, None)
-        {
-            return true;
-        }
-    }
-    false
+fn is_gateway_blocked_by_subnet_nsg(gateway_props: &Value, nsg_index: &NsgIndex) -> bool {
+    subnet_ids(gateway_props).any(|subnet_id| {
+        nsg_index
+            .nsg_id_for_subnet(subnet_id)
+            .is_some_and(|nsg_id| !nsg_index.nsg_allows_internet(nsg_id, true, None))
+    })
 }
 
 /// `true` when Front Door targets the gateway directly (by resource ID for Private Link) or via
@@ -662,36 +556,14 @@ fn is_gateway_behind_front_door(
     dns: &DnsIndex,
     front_door_origins: &FrontDoorOriginIndex,
 ) -> bool {
-    if front_door_origins.targets_resource_id(gateway_id) {
-        return true;
-    }
-
-    for (_, pip) in public_frontends {
-        if front_door_origins.targets_host(&pip.ip_address) {
-            return true;
-        }
-        if let Some(fqdn) = pip.normalized_dns_fqdn()
-            && front_door_origins.targets_host(&fqdn)
-        {
-            return true;
-        }
-        if let Some(rev) = pip.normalized_reverse_fqdn()
-            && front_door_origins.targets_host(&rev)
-        {
-            return true;
-        }
-        for (dns_fqdn, _) in dns
-            .fqdns_for_ip(&pip.ip_address)
-            .into_iter()
-            .chain(dns.fqdns_for_resource_id(&pip.id))
-        {
-            if front_door_origins.targets_host(&dns_fqdn) {
-                return true;
-            }
-        }
-    }
-
-    false
+    front_door_origins.targets_resource_id(gateway_id)
+        || public_frontends.iter().any(|&(_, pip)| {
+            [&pip.ip_address, &pip.dns_fqdn, &pip.reverse_fqdn]
+                .into_iter()
+                .any(|host| front_door_origins.targets_host(host))
+                || dns_names_for_pip(dns, pip)
+                    .any(|(fqdn, _)| front_door_origins.targets_host(&fqdn))
+        })
 }
 
 #[cfg(test)]
@@ -704,22 +576,22 @@ mod tests {
     use crate::auth::TokenProvider;
     use crate::azure::ArmClient;
 
+    /// Context with a throwaway client; `process_app_gateways` makes no network calls.
     fn test_ctx() -> EnumerationContext {
         let cred = azure_identity::DeveloperToolsCredential::new(None).unwrap();
-        let tp = Arc::new(TokenProvider::from_credential(cred, crate::auth::ARM_SCOPE));
+        let tp = Arc::new(TokenProvider::from_credential(cred));
         let client = Arc::new(ArmClient::new(tp, 4, false).unwrap());
         EnumerationContext::new(client, vec![])
     }
 
+    /// An unattached Public IP with the given address and `dnsSettings.fqdn`.
     fn sample_pip(id: &str, ip: &str, dns_fqdn: &str) -> PublicIpInfo {
         PublicIpInfo {
             id: id.to_owned(),
             name: "pip-agw".to_owned(),
             resource_type: "Microsoft.Network/publicIPAddresses".to_owned(),
             subscription_id: "sub1".to_owned(),
-            tenant_id: None,
             resource_group: "rg1".to_owned(),
-            location: Some("westeurope".to_owned()),
             sku_name: "Standard".to_owned(),
             ip_address: ip.to_owned(),
             dns_fqdn: dns_fqdn.to_owned(),

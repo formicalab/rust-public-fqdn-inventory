@@ -108,8 +108,6 @@ pub struct ExposureRecord {
     pub port: Option<String>,
     /// High-level exposure category.
     pub category: ExposureCategory,
-    /// Entra tenant ID of the owning resource, when reported by Resource Graph.
-    pub tenant_id: Option<String>,
     /// Owning subscription ID.
     pub subscription_id: String,
     /// Owning subscription display name.
@@ -124,8 +122,6 @@ pub struct ExposureRecord {
     pub resource_name: String,
     /// Full ARM resource ID.
     pub resource_id: String,
-    /// Azure region of the resource.
-    pub location: Option<String>,
     /// Optional details such as listener name, Front Door endpoint, or attached VM/LB ports.
     pub details: Option<String>,
     /// Result of probing port 443 over TLS (populated unless `--skip-tls` is set).
@@ -213,6 +209,9 @@ pub struct AppGwChain {
     pub rule: Option<String>,
     /// Gateway URL paths served by this backend pool (`(default)` for the default path-map target).
     pub path_match: Option<String>,
+    /// Whether this target catches any path (basic rule, path-map default or a `/*` path). Kept
+    /// apart from `path_match`, which abbreviates long path lists (internal).
+    pub serves_default: bool,
     /// Backend address pool name.
     pub backend_pool: Option<String>,
     /// Backend HTTP setting (`name (Https:443)`), or the redirect target for redirect rules.
@@ -233,9 +232,6 @@ pub struct AppGwChain {
     pub destination_location: Option<String>,
     /// ARM resource ID(s) (`; `-separated) of the tenant resource(s) the destination maps to.
     pub destination_resource_id: Option<String>,
-    /// Aggregated backend health of the matched pool/settings (`Healthy (3/3)`,
-    /// `Unhealthy (1/3)`, ...), or why it is not available. Only filled with `--backend-health`.
-    pub backend_health: Option<String>,
     /// Backend FQDNs awaiting DNS resolution (internal).
     pub pending_fqdns: Vec<String>,
     /// Backend IPs known without DNS (literal addresses and NIC private IPs; internal).
@@ -315,10 +311,34 @@ pub fn is_non_public_ip(host: &str) -> bool {
     }
 }
 
-/// Shared fixtures for unit tests of the modules that consume Front Door rows.
+/// Shared fixtures for unit tests.
 #[cfg(test)]
 pub mod test_support {
-    use super::{AppGwChain, FrontDoorRouteRecord};
+    use super::{AppGwChain, EndpointKind, ExposureCategory, ExposureRecord, FrontDoorRouteRecord};
+
+    /// A minimal, unprobed FQDN record (`app.contoso.com` on a Public IP resource). Tests override
+    /// only the fields they exercise.
+    pub fn exposure_record() -> ExposureRecord {
+        ExposureRecord {
+            endpoint: "app.contoso.com".to_owned(),
+            endpoint_kind: EndpointKind::Fqdn,
+            fqdn: Some("app.contoso.com".to_owned()),
+            fqdn_source: None,
+            public_ip: None,
+            port: None,
+            category: ExposureCategory::DirectPublicIp,
+            subscription_id: "sub".to_owned(),
+            subscription_name: None,
+            resource_group: "rg".to_owned(),
+            resource_type: "Microsoft.Network/publicIPAddresses".to_owned(),
+            resource_kind: "Microsoft.Network/publicIPAddresses".to_owned(),
+            resource_name: "pip".to_owned(),
+            resource_id: "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip".to_owned(),
+            details: None,
+            backed_by_nva_firewall: false,
+            tls: None,
+        }
+    }
 
     /// A minimal routed, active Front Door row (`www.contoso.com`, route `www-route`, origin group
     /// `og-web`, literal origin IP `203.0.113.10`). Tests override only the fields they exercise.

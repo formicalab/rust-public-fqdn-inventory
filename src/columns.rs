@@ -1,15 +1,12 @@
 //! Single source of truth for the tabular report layout shared by the Excel and CSV writers.
 //!
-//! Both output formats emit two tables: the main *exposure* table (one row per
-//! [`ExposureRecord`]) and the *Front Door routing* table (one row per
-//! [`FrontDoorRouteRecord`]). Their column order, header names and the mapping from a record to its
-//! cell values used to be spelled out separately for each writer (a hand-maintained CSV header
-//! string, a matching `writeln!` format string and a hand-maintained Excel column list), which made
-//! it easy for the formats to drift apart. This module defines each table exactly once:
+//! The reports have three tables: the main *exposure* table (one row per [`ExposureRecord`]), the
+//! *Front Door routing* table (one row per [`FrontDoorRouteRecord`]) and the Excel-only *ingress
+//! destinations* summary (one row per [`DestinationRow`]). Each is defined exactly once here so
+//! the Excel and CSV writers cannot drift apart:
 //!
-//! - [`EXPOSURE_COLUMNS`] / [`FD_ROUTING_COLUMNS`] list, per column, the Excel header, the CSV
-//!   header and the Excel column width;
-//! - [`exposure_cells`] / [`fd_route_cells`] turn a record into its cell values in that same order;
+//! - the `*_COLUMNS` arrays list, per column, the Excel header, the CSV header and the Excel width;
+//! - the `*_cells` functions turn a record into its cell values in that same order;
 //! - the `*_COL` constants give the indexes of the columns that Excel colours conditionally.
 //!
 //! The writers only decide *how* to render a cell (formatting, escaping); *what* the cells are and
@@ -46,10 +43,10 @@ const fn col(excel_header: &'static str, csv_header: &'static str, width: f64) -
 pub const EXPOSURE_COLUMN_COUNT: usize = 22;
 
 /// Number of columns in the Front Door routing table.
-pub const FD_ROUTING_COLUMN_COUNT: usize = 38;
+pub const FD_ROUTING_COLUMN_COUNT: usize = 37;
 
 /// Number of columns in the `Ingress Destinations` table.
-pub const DESTINATION_COLUMN_COUNT: usize = 12;
+pub const DESTINATION_COLUMN_COUNT: usize = 11;
 
 /// Columns of the main exposure table (`Public Exposure` sheet / primary CSV).
 pub const EXPOSURE_COLUMNS: [Column; EXPOSURE_COLUMN_COUNT] = [
@@ -79,11 +76,11 @@ pub const EXPOSURE_COLUMNS: [Column; EXPOSURE_COLUMN_COUNT] = [
 
 /// Columns of the Front Door routing table (`Front Door Routing` sheet / `--fd-routes-csv`).
 ///
-/// The first 21 columns describe the Front Door side (FQDN -> route -> origin). The remaining
-/// columns, starting at `Ingress Chain` ([`FD_CHAIN_FIRST_COL`]), describe the whole ingress path:
-/// `Ingress Chain` is a one-line human-readable summary of the full path (filled for every row),
-/// and the following 13 columns (`Origin App Gateway` .. `App Gateway Chain Status`) are the
-/// structured Application Gateway hop behind an origin (empty for origins that are not a gateway).
+/// The columns before [`FD_CHAIN_FIRST_COL`] describe the Front Door side (FQDN -> route ->
+/// origin). `Ingress Chain` is a one-line summary of the whole path (filled for every row); the
+/// columns after it detail the Application Gateway hop behind an origin and are empty for other
+/// origins, except `Destination Location` / `Destination Azure Resource ID`, which every
+/// classified row carries.
 pub const FD_ROUTING_COLUMNS: [Column; FD_ROUTING_COLUMN_COUNT] = [
     col("Subscription ID", "subscription_id", 38.0),
     col("Subscription Name", "subscription_name", 30.0),
@@ -137,7 +134,6 @@ pub const FD_ROUTING_COLUMNS: [Column; FD_ROUTING_COLUMN_COUNT] = [
         "destination_resource_id",
         60.0,
     ),
-    col("Backend Health", "backend_health", 30.0),
     col("App Gateway Chain Status", "appgw_chain_status", 34.0),
 ];
 
@@ -162,7 +158,6 @@ pub const DESTINATION_COLUMNS: [Column; DESTINATION_COLUMN_COUNT] = [
         36.0,
     ),
     col("Serves Default Path", "serves_default_path", 22.0),
-    col("Backend Health", "backend_health", 30.0),
     col("Ingress Rows", "ingress_rows", 14.0),
 ];
 
@@ -181,9 +176,9 @@ pub const FD_STATE_COL: usize = 20;
 /// Excel gives the block's headers a distinct colour so it stands out from the Front Door columns.
 pub const FD_CHAIN_FIRST_COL: usize = 21;
 /// Front Door table column holding the Application Gateway chain status (colour-coded).
-pub const FD_CHAIN_STATUS_COL: usize = 37;
+pub const FD_CHAIN_STATUS_COL: usize = 36;
 
-/// A single cell value of the exposure table.
+/// A typed cell value of the exposure and destination tables (Front Door cells are all text).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cell<'a> {
     /// Text cell. An empty string means "no value".
@@ -277,7 +272,6 @@ pub fn fd_route_cells(r: &FrontDoorRouteRecord) -> [Cow<'_, str>; FD_ROUTING_COL
         b(a.backend_detail.as_deref().unwrap_or("")),
         b(a.destination_location.as_deref().unwrap_or("")),
         b(a.destination_resource_id.as_deref().unwrap_or("")),
-        b(a.backend_health.as_deref().unwrap_or("")),
         b(a.status.as_deref().unwrap_or("")),
     ]
 }
@@ -296,7 +290,6 @@ pub fn destination_cells(d: &DestinationRow) -> [Cell<'_>; DESTINATION_COLUMN_CO
         Cell::Text(&d.via_gateways),
         Cell::Text(&d.via_pools),
         Cell::Text(&d.serves_default_path),
-        Cell::Text(&d.backend_health),
         Cell::Int(Some(d.ingress_rows as i64)),
     ]
 }
@@ -323,17 +316,17 @@ fn abbreviate_list(list: &str) -> String {
     }
 }
 
-/// Drops the parenthesised detail of a column value (`poste-it-AWS (PathBasedRouting, priority 100)`
-/// -> `poste-it-AWS`) so the summary keeps the object names only.
+/// Drops the parenthesised detail of a column value (`rule1 (PathBasedRouting, priority 100)`
+/// -> `rule1`) so the summary keeps the object names only.
 fn name_only(value: &str) -> &str {
     value.split(" (").next().unwrap_or(value)
 }
 
 /// Composes the one-line, human-readable ingress path of a Front Door row, e.g.
 ///
-/// `www.poste.it -> route wwwposteit-routing (Changed by RuleSet 'X') -> origin group AppGw-TO
-/// [172.213.252.12] -> App Gateway ponewebappgwTO01azin -> listener www.poste.it -> rule
-/// poste-it-AWS -> path /assets/*, /img/* -> pool poste-it-AWS -> awscms.poste.it [54.1.1.1, ...]`
+/// `www.contoso.com -> route www-route (Changed by RuleSet 'X') -> origin group og-appgw
+/// [203.0.113.12] -> App Gateway agw-prod -> listener www.contoso.com -> rule rule-static ->
+/// path /assets/*, /img/* -> pool pool-static -> cms.contoso.net [198.51.100.7, ...] (AWS)`
 ///
 /// It exists because the structured chain columns sit far to the right of the FQDN: once the sheet
 /// is scrolled, the reader would otherwise lose the context of the row. Only names are kept
@@ -408,7 +401,7 @@ fn ingress_chain(r: &FrontDoorRouteRecord) -> String {
         (None, None) => None,
     };
     if let Some(backend) = backend {
-        // The location of the final destination closes the chain, e.g. `awscms.poste.it [...] (AWS)`.
+        // The location of the final destination closes the chain, e.g. `cms.contoso.net [...] (AWS)`.
         match location {
             Some(loc) => hops.push(format!("{backend} ({loc})")),
             None => hops.push(backend),

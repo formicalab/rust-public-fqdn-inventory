@@ -16,11 +16,11 @@
 //!    (own hostnames, Azure DNS CNAME aliases, and DNS Alias records targeting the resource).
 //!
 //! # What "public" means here
-//! A resource is dropped (counted as "skipped") when any of the following makes it unreachable
-//! from arbitrary internet clients: `publicNetworkAccess = Disabled`, a firewall whose default
-//! action is `Deny` without an allow-all (`0.0.0.0/0`) rule, VNet/ILB/internal-only deployment,
-//! or a subnet NSG that has no inbound-from-Internet allow rule. A resource whose firewall could
-//! not be read (e.g. RBAC) is kept and tagged `firewall=unverified` rather than silently hidden.
+//! A resource is dropped when something makes it unreachable from arbitrary internet clients:
+//! `publicNetworkAccess = Disabled`, a firewall whose default action is `Deny` without an
+//! allow-all (`0.0.0.0/0`) rule, VNet/ILB/internal-only deployment, or a subnet NSG that has no
+//! inbound-from-Internet allow rule. A resource whose firewall could not be read (e.g. RBAC) is
+//! kept and tagged `firewall=unverified` rather than silently hidden.
 //!
 //! # Side outputs
 //! Besides records, [`PaasDiscovery`] exposes a [`TrafficManagerIndex`] (so other enumerators can
@@ -31,16 +31,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::azure::resource_graph;
-use crate::enumerators::EnumerationContext;
 use crate::enumerators::dns::DnsIndex;
 use crate::enumerators::firewall::{
     ArmFirewallTarget, FirewallDecision, NsgIndex, aks_allows_internet, batch_allows_internet,
     container_app_allows_internet, cosmos_allows_internet, event_grid_allows_internet,
     iothub_allows_internet, kusto_allows_internet, search_allows_internet,
 };
+use crate::enumerators::{EnumerationContext, array_at, flag, join_ports, properties_of, str_at};
 use crate::error::Result;
 use crate::model::{
     EndpointKind, ExposureCategory, ExposureRecord, format_proto_port, format_resource_kind,
@@ -80,9 +81,7 @@ resources
     type,
     kind,
     subscriptionId,
-    tenantId,
     resourceGroup,
-    location,
     properties = pack(
         'publicNetworkAccess', properties.publicNetworkAccess,
         'hostingEnvironmentProfile', properties.hostingEnvironmentProfile,
@@ -127,7 +126,9 @@ resources
 /// Filter semantics (KQL `tostring(<missing>)` is `''`, so a missing property never excludes a row):
 /// - `publicNetworkAccess` = `Disabled` / `SecuredByPerimeter` (also under `network.`) -> private only.
 /// - `network.delegatedSubnetResourceId` / `subnetId` set -> the service is injected into a VNet subnet
-///   (e.g. PostgreSQL/MySQL flexible servers with private access), i.e. not internet facing.
+///   (e.g. PostgreSQL/MySQL flexible servers with private access), i.e. not internet facing. SQL
+///   managed instances are exempt from the `subnetId` test: they all live in a subnet, and their
+///   public data endpoint is a separate opt-in (`publicDataEndpointEnabled`).
 /// - `networkAcls` / `networkACLs` / `networkRuleSet` `defaultAction = Deny` -> firewall is default-deny,
 ///   so the row is dropped here (it is not re-examined in Rust). Remaining rows are "possibly public"
 ///   and are refined by the inline predicates in [`crate::enumerators::firewall`] and ARM firewall checks.
@@ -174,7 +175,7 @@ resources
     and tostring(properties.publicNetworkAccess) !~ 'SecuredByPerimeter'
     and tostring(properties.network.publicNetworkAccess) !~ 'Disabled'
     and isempty(properties.network.delegatedSubnetResourceId)
-    and isempty(properties.subnetId)
+    and (isempty(properties.subnetId) or type =~ 'microsoft.sql/managedinstances')
     and tostring(properties.networkAcls.defaultAction) !~ 'Deny'
     and tostring(properties.networkACLs.defaultAction) !~ 'Deny'
     and tostring(properties.networkRuleSet.defaultAction) !~ 'Deny'
@@ -184,9 +185,7 @@ resources
     type,
     kind,
     subscriptionId,
-    tenantId,
     resourceGroup,
-    location,
     properties = pack(
         'customDomain', properties.customDomain,
         'primaryEndpoints', pack('web', properties.primaryEndpoints.web, 'blob', properties.primaryEndpoints.blob),
@@ -263,16 +262,38 @@ impl TrafficManagerIndex {
     pub fn fqdns_for_resource_id(&self, resource_id: &str) -> Vec<String> {
         self.resource_id_to_fqdns
             .get(&normalize_resource_id(resource_id))
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// Traffic Manager FQDNs (sorted) whose external endpoint target is `host_or_ip`.
     pub fn fqdns_for_host(&self, host_or_ip: &str) -> Vec<String> {
         normalize_fqdn(host_or_ip)
             .and_then(|h| self.host_to_fqdns.get(&h))
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Registers every enabled endpoint of the profile named `tm_fqdn`; disabled endpoints do not
+    /// answer DNS queries.
+    fn insert_endpoints(&mut self, endpoints: &[Value], tm_fqdn: &str) {
+        for endpoint in endpoints.iter().map(properties_of) {
+            if str_at(endpoint, "/endpointStatus")
+                .is_some_and(|s| s.eq_ignore_ascii_case("Disabled"))
+            {
+                continue;
+            }
+            if let Some(resource_id) = str_at(endpoint, "/targetResourceId") {
+                self.insert_resource_target(resource_id, tm_fqdn);
+            }
+            if let Some(target) = str_at(endpoint, "/target") {
+                self.insert_host_target(target, tm_fqdn);
+            }
+        }
     }
 }
 
@@ -291,63 +312,27 @@ pub struct PaasDiscovery {
     pub claimed_pip_ids: HashSet<String>,
 }
 
-/// Common ARG envelope of a PaaS resource plus its (already trimmed) `properties` bag.
-#[derive(Debug)]
+/// Common ARG envelope of a PaaS resource plus its (already trimmed) `properties` bag. Rows that do
+/// not match this shape are skipped.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PaasRow {
     /// ARM resource ID.
     id: String,
     /// Resource name (not the FQDN; e.g. an AI Search service name).
     name: String,
     /// ARM resource type as returned by ARG (original casing preserved for the report).
+    #[serde(rename = "type")]
     resource_type: String,
     /// Optional ARM `kind` (e.g. `app,linux`, `OpenAI`).
     kind: Option<String>,
+    /// Owning subscription GUID.
     subscription_id: String,
-    tenant_id: Option<String>,
+    /// Resource group name.
     resource_group: String,
-    location: Option<String>,
     /// The `pack(...)` projection from the KQL; `Value::Null` when absent.
+    #[serde(default)]
     properties: Value,
-}
-
-impl PaasRow {
-    /// Builds a row by *moving* the fields out of the ARG JSON object (no deep clone of `properties`).
-    ///
-    /// Returns `None` (the row is skipped) when the value is not an object, a required field
-    /// (`id`, `name`, `type`, `subscriptionId`, `resourceGroup`) is missing or not a string, or an
-    /// optional field (`kind`, `tenantId`, `location`) has a non-string, non-null value.
-    fn from_value(mut val: Value) -> Option<Self> {
-        let obj = val.as_object_mut()?;
-        Some(Self {
-            id: take_string(obj, "id")?,
-            name: take_string(obj, "name")?,
-            resource_type: take_string(obj, "type")?,
-            kind: take_optional_string(obj, "kind")?,
-            subscription_id: take_string(obj, "subscriptionId")?,
-            tenant_id: take_optional_string(obj, "tenantId")?,
-            resource_group: take_string(obj, "resourceGroup")?,
-            location: take_optional_string(obj, "location")?,
-            properties: obj.remove("properties").unwrap_or(Value::Null),
-        })
-    }
-}
-
-/// Removes `key` from `obj` and returns it if it is a JSON string.
-fn take_string(obj: &mut Map<String, Value>, key: &str) -> Option<String> {
-    match obj.remove(key) {
-        Some(Value::String(s)) => Some(s),
-        _ => None,
-    }
-}
-
-/// Removes `key` from `obj`: `Some(None)` if absent/null, `Some(Some(s))` for a string,
-/// and `None` (invalid row) for any other JSON type.
-fn take_optional_string(obj: &mut Map<String, Value>, key: &str) -> Option<Option<String>> {
-    match obj.remove(key) {
-        None | Some(Value::Null) => Some(None),
-        Some(Value::String(s)) => Some(Some(s)),
-        Some(_) => None,
-    }
 }
 
 /// Fetches raw PaaS rows via two compact Resource Graph queries run concurrently.
@@ -382,17 +367,13 @@ pub fn collect_needed_nsg_ids(
     out: &mut HashSet<String>,
 ) {
     for val in web_compute_rows {
-        if val
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("microsoft.apimanagement/service"))
-            && val
-                .pointer("/properties/virtualNetworkType")
-                .and_then(Value::as_str)
+        if is_type(val, "microsoft.apimanagement/service")
+            && str_at(val, "/properties/virtualNetworkType")
                 .is_some_and(|v| v.eq_ignore_ascii_case("External"))
-            && let Some(subnet_id) = val
-                .pointer("/properties/virtualNetworkConfiguration/subnetResourceId")
-                .and_then(Value::as_str)
+            && let Some(subnet_id) = str_at(
+                val,
+                "/properties/virtualNetworkConfiguration/subnetResourceId",
+            )
             && let Some(nsg_id) = subnet_to_nsg.get(&normalize_resource_id(subnet_id))
         {
             out.insert(nsg_id.clone());
@@ -415,40 +396,16 @@ pub fn collect_arm_firewall_targets(
     let internal_ases = collect_internal_ase_ids(web_compute_rows);
     let mut targets = Vec::new();
     for val in web_compute_rows.iter().chain(data_service_rows.iter()) {
-        let Some(id) = val.get("id").and_then(Value::as_str) else {
+        let (Some(id), Some(rtype)) = (str_at(val, "/id"), str_at(val, "/type")) else {
             continue;
         };
-        let Some(rtype) = val.get("type").and_then(Value::as_str) else {
-            continue;
-        };
-        let lower = rtype.to_ascii_lowercase();
-        let needs_arm_check = match lower.as_str() {
-            "microsoft.web/sites" | "microsoft.web/sites/slots" => {
-                let props = val.get("properties");
-                let disabled = props.is_some_and(is_public_access_disabled);
-                let in_internal_ase = props
-                    .and_then(|p| p.pointer("/hostingEnvironmentProfile/id"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|ase_id| internal_ases.contains(&normalize_resource_id(ase_id)));
-                !disabled && !in_internal_ase
-            }
-            "microsoft.sql/servers"
-            | "microsoft.synapse/workspaces"
-            | "microsoft.dbforpostgresql/flexibleservers"
-            | "microsoft.dbforpostgresql/servers"
-            | "microsoft.dbformysql/flexibleservers"
-            | "microsoft.dbformysql/servers"
-            | "microsoft.cache/redis"
-            | "microsoft.eventhub/namespaces"
-            | "microsoft.servicebus/namespaces"
-            | "microsoft.relay/namespaces" => true,
-            _ => false,
-        };
-        if needs_arm_check {
-            targets.push(ArmFirewallTarget {
-                resource_id: id.to_owned(),
-                resource_type: rtype.to_owned(),
-            });
+        let is_private_app = (rtype.eq_ignore_ascii_case("microsoft.web/sites")
+            || rtype.eq_ignore_ascii_case("microsoft.web/sites/slots"))
+            && val
+                .get("properties")
+                .is_some_and(|props| is_private_web_app(props, &internal_ases));
+        if !is_private_app {
+            targets.extend(ArmFirewallTarget::new(id, rtype));
         }
     }
     targets
@@ -489,25 +446,15 @@ pub fn process_paas_rows(
     // must be indexed before any child row is processed. Both sets hold lowercased ARM IDs.
     // - ILB ASE (`internalLoadBalancingMode` != None): every app inside is private.
     // - Container Apps environment with `vnetConfiguration.internal = true`: every app inside is private.
-    let mut internal_aca_envs = HashSet::new();
     let internal_ases = collect_internal_ase_ids(&web_compute_rows);
-    for val in &web_compute_rows {
-        if val
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("microsoft.app/managedenvironments"))
-            && val
-                .pointer("/properties/vnetConfiguration/internal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            && let Some(id) = val.get("id").and_then(Value::as_str)
-        {
-            internal_aca_envs.insert(normalize_resource_id(id));
-        }
-    }
+    let internal_aca_envs = ids_where(
+        &web_compute_rows,
+        "microsoft.app/managedenvironments",
+        |env| flag(env, "/properties/vnetConfiguration/internal"),
+    );
 
     for val in web_compute_rows.into_iter().chain(data_service_rows) {
-        let Some(row) = PaasRow::from_value(val) else {
+        let Ok(row) = serde_json::from_value::<PaasRow>(val) else {
             continue;
         };
 
@@ -520,162 +467,77 @@ pub fn process_paas_rows(
             continue;
         }
 
+        let props = &row.properties;
         // Apply ARM-level firewall check decision (Web Apps, SQL, Postgres, MySQL, Redis, ServiceBus, EventHubs).
         let fw_decision = firewall_decisions
             .get(&normalize_resource_id(&row.id))
             .copied()
             .unwrap_or(FirewallDecision::Allowed);
-        if fw_decision == FirewallDecision::Blocked {
+        if fw_decision == FirewallDecision::Blocked
+            || is_restricted_inline(&rtype, props, &internal_ases, &internal_aca_envs)
+        {
             skipped_firewall += 1;
             continue;
         }
-        let fw_note =
-            (fw_decision == FirewallDecision::Unverified).then_some("firewall=unverified");
-        // Details for the services that report an ARG-level "public but misconfigured" hint
-        // (Storage, Key Vault, ACR). Built lazily because most resource types never use it.
-        let base_note = || {
-            join_details(
-                fw_note.map(str::to_owned),
-                build_public_misconfig_hint(&row.properties).as_deref(),
-            )
-        };
+        let mut details =
+            (fw_decision == FirewallDecision::Unverified).then(|| "firewall=unverified".to_owned());
+        let mut public_ip = None;
 
-        match rtype.as_str() {
-            // App Service / Functions (and their deployment slots). Network-level restrictions
-            // (IP/service-tag access restrictions) were already folded into `firewall_decisions`.
+        // Each arm names the endpoints of a reachable resource. `None` emits nothing at all,
+        // whereas an empty list still reports the Azure DNS Alias records targeting the resource.
+        let hosts: Option<Hosts> = match rtype.as_str() {
+            // App Service / Functions (and their deployment slots).
             "microsoft.web/sites" | "microsoft.web/sites/slots" => {
-                // Skip if public access is disabled OR if hosted inside a private ILB App Service Environment.
-                let in_internal_ase = row
-                    .properties
-                    .pointer("/hostingEnvironmentProfile/id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| internal_ases.contains(&normalize_resource_id(id)));
-                if is_public_access_disabled(&row.properties) || in_internal_ase {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                // `hostNames` lists the default `*.azurewebsites.net` name plus every bound custom
-                // domain; the entry equal to `defaultHostName` is labelled as the default one.
-                let mut hosts: Vec<(String, &'static str)> = Vec::new();
-                let default_host =
-                    str_prop(&row.properties, &["defaultHostName"]).and_then(normalize_fqdn);
-                if let Some(arr) = row.properties.get("hostNames").and_then(Value::as_array) {
-                    for h in arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(normalize_fqdn)
-                    {
-                        let src = if default_host.as_deref() == Some(h.as_str()) {
-                            "app_service_default_hostname"
-                        } else {
-                            "app_service_custom_domain"
-                        };
-                        hosts.push((h, src));
-                    }
-                }
-                // Fall back to the default host name if `hostNames` was missing/empty.
-                if hosts.is_empty()
-                    && let Some(def) = default_host
-                {
-                    hosts.push((def, "app_service_default_hostname"));
-                }
-                let detail =
-                    join_details(row.kind.as_deref().map(|k| format!("kind={k}")), fw_note);
-                emit_fqdn_records(ctx, &row, hosts, None, detail, dns, &mut records);
+                let kind = row.kind.as_deref().map(|k| format!("kind={k}"));
+                details = join_details(kind, details.as_deref());
+                Some(web_app_hosts(props))
             }
-            // Static Web Apps have no ARM-level firewall; only `publicNetworkAccess` can hide them.
             "microsoft.web/staticsites" => {
-                if is_public_access_disabled(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                let mut hosts = Vec::new();
-                if let Some(arr) = row
-                    .properties
-                    .get("customDomains")
-                    .and_then(Value::as_array)
-                {
-                    for h in arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(normalize_fqdn)
-                    {
-                        hosts.push((h, "static_web_app_custom_domain"));
-                    }
-                }
-                if let Some(def) =
-                    str_prop(&row.properties, &["defaultHostname"]).and_then(normalize_fqdn)
-                {
-                    hosts.push((def, "static_web_app_default_hostname"));
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
+                let custom = array_at(props, "/customDomains")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(normalize_fqdn)
+                    .map(|h| (h, "static_web_app_custom_domain"));
+                let default = fqdn_at(props, "/defaultHostname")
+                    .map(|h| (h, "static_web_app_default_hostname"));
+                Some(custom.chain(default).collect())
             }
-            // Container Apps: public only when ingress is external, the hosting environment is not
-            // internal, and any IP restrictions still admit the internet (see `container_app_allows_internet`).
             "microsoft.app/containerapps" => {
-                if !container_app_allows_internet(&row.properties, &internal_aca_envs) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                let mut hosts = Vec::new();
-                if let Some(arr) = row
-                    .properties
-                    .pointer("/configuration/ingress/customDomains")
-                    .and_then(Value::as_array)
-                {
-                    for cd in arr {
-                        if let Some(h) = cd
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .and_then(normalize_fqdn)
-                        {
-                            hosts.push((h, "container_app_custom_domain"));
-                        }
-                    }
-                }
-                if let Some(fqdn) = row
-                    .properties
-                    .pointer("/configuration/ingress/fqdn")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_fqdn)
-                {
-                    hosts.push((fqdn, "container_app_fqdn"));
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
+                let custom = array_at(props, "/configuration/ingress/customDomains")
+                    .iter()
+                    .filter_map(|domain| fqdn_at(domain, "/name"))
+                    .map(|h| (h, "container_app_custom_domain"));
+                let default = fqdn_at(props, "/configuration/ingress/fqdn")
+                    .map(|h| (h, "container_app_fqdn"));
+                Some(custom.chain(default).collect())
             }
             // API Management. The service owns a Public IP in every VNet mode, so its IP/ID are
             // claimed first (before any early `continue`); only then is public reachability decided.
             "microsoft.apimanagement/service" => {
                 // Claim APIM's associated Public IP resource ID & IP addresses even if skipped as
                 // Internal/NSG-blocked so Direct PIP does not re-emit them as bare IPs.
-                if let Some(pip_id) = str_prop(&row.properties, &["publicIpAddressId"])
+                if let Some(pip_id) = str_at(props, "/publicIpAddressId")
                     && !pip_id.trim().is_empty()
                 {
                     claimed_pip_ids.insert(normalize_resource_id(pip_id));
                 }
-                let mut first_ip = None;
-                let mut dns_ip_hosts = Vec::new();
-                if let Some(ips) = row
-                    .properties
-                    .get("publicIPAddresses")
-                    .and_then(Value::as_array)
+                let mut hosts = Vec::new();
+                for ip in array_at(props, "/publicIPAddresses")
+                    .iter()
+                    .filter_map(Value::as_str)
                 {
-                    for ip in ips.iter().filter_map(Value::as_str) {
-                        let norm_ip = ip.trim().to_ascii_lowercase();
-                        if !norm_ip.is_empty() {
-                            if first_ip.is_none() {
-                                first_ip = Some(ip.trim().to_owned());
-                            }
-                            claimed_ip_addrs.insert(norm_ip);
-                            // Names in Azure DNS that point (A/AAAA) at the APIM gateway IP.
-                            dns_ip_hosts.extend(dns.fqdns_for_ip(ip));
-                        }
+                    let trimmed = ip.trim();
+                    if !trimmed.is_empty() {
+                        public_ip.get_or_insert_with(|| trimmed.to_owned());
+                        claimed_ip_addrs.insert(trimmed.to_ascii_lowercase());
+                        // Names in Azure DNS that point (A/AAAA) at the APIM gateway IP.
+                        hosts.extend(dns.fqdns_for_ip(ip));
                     }
                 }
 
                 // Internal VNet mode (or disabled public access) means no internet-facing gateway.
-                let vnet_type = str_prop(&row.properties, &["virtualNetworkType"]);
-                if is_public_access_disabled(&row.properties)
+                let vnet_type = str_at(props, "/virtualNetworkType");
+                if is_public_access_disabled(props)
                     || vnet_type.is_some_and(|v| v.eq_ignore_ascii_case("Internal"))
                 {
                     skipped_firewall += 1;
@@ -683,10 +545,8 @@ pub fn process_paas_rows(
                 }
                 // External VNet-injected APIM can still be restricted from the internet by its subnet NSG.
                 if vnet_type.is_some_and(|v| v.eq_ignore_ascii_case("External"))
-                    && let Some(subnet_id) = row
-                        .properties
-                        .pointer("/virtualNetworkConfiguration/subnetResourceId")
-                        .and_then(Value::as_str)
+                    && let Some(subnet_id) =
+                        str_at(props, "/virtualNetworkConfiguration/subnetResourceId")
                     && let Some(nsg_id) = nsg_index.nsg_id_for_subnet(subnet_id)
                     && !nsg_index.nsg_allows_internet(nsg_id, false, None)
                 {
@@ -694,755 +554,279 @@ pub fn process_paas_rows(
                     continue;
                 }
 
-                // Host names: DNS names pointing at the gateway IP, then custom hostnames, the
-                // gateway URL and (unless disabled) the developer portal.
-                let mut hosts = dns_ip_hosts;
-                if let Some(cfgs) = row
-                    .properties
-                    .get("hostnameConfigurations")
-                    .and_then(Value::as_array)
-                {
-                    for cfg in cfgs {
-                        if let Some(h) = cfg
-                            .get("hostName")
-                            .and_then(Value::as_str)
-                            .and_then(normalize_fqdn)
-                        {
-                            hosts.push((h, "apim_hostname"));
-                        }
-                    }
-                }
-                if let Some(gw) = str_prop(&row.properties, &["gatewayUrl"]).and_then(extract_host)
-                {
-                    hosts.push((gw, "apim_gateway_url"));
-                }
-                if !str_prop(&row.properties, &["developerPortalStatus"])
+                // After the DNS names of the gateway IP: custom hostnames, the gateway URL and
+                // (unless disabled) the developer portal.
+                hosts.extend(
+                    array_at(props, "/hostnameConfigurations")
+                        .iter()
+                        .filter_map(|config| fqdn_at(config, "/hostName"))
+                        .map(|h| (h, "apim_hostname")),
+                );
+                hosts.extend(url_host_at(props, "/gatewayUrl").map(|h| (h, "apim_gateway_url")));
+                if !str_at(props, "/developerPortalStatus")
                     .is_some_and(|s| s.eq_ignore_ascii_case("Disabled"))
-                    && let Some(dev_portal) =
-                        str_prop(&row.properties, &["developerPortalUrl"]).and_then(extract_host)
                 {
-                    hosts.push((dev_portal, "apim_developer_portal"));
+                    hosts.extend(
+                        url_host_at(props, "/developerPortalUrl")
+                            .map(|h| (h, "apim_developer_portal")),
+                    );
                 }
-                emit_fqdn_records(ctx, &row, hosts, first_ip, None, dns, &mut records);
+                Some(hosts)
             }
             // Bastion is not a "public endpoint" in itself, but its Public IP must be claimed so
             // the Direct Public IP enumerator does not list it; the `dnsName` FQDN is reported instead.
             "microsoft.network/bastionhosts" => {
-                // Claim Bastion's Public IP(s) and expose Bastion via its dnsName FQDN instead of bare IP.
-                if let Some(cfgs) = row
-                    .properties
-                    .get("ipConfigurations")
-                    .and_then(Value::as_array)
-                {
-                    for cfg in cfgs {
-                        if let Some(pip_id) = cfg
-                            .pointer("/properties/publicIPAddress/id")
-                            .and_then(Value::as_str)
-                            && !pip_id.trim().is_empty()
-                        {
-                            claimed_pip_ids.insert(normalize_resource_id(pip_id));
-                        }
+                for config in array_at(props, "/ipConfigurations") {
+                    if let Some(pip_id) = str_at(config, "/properties/publicIPAddress/id")
+                        && !pip_id.trim().is_empty()
+                    {
+                        claimed_pip_ids.insert(normalize_resource_id(pip_id));
                     }
                 }
-                if let Some(dns_name) =
-                    str_prop(&row.properties, &["dnsName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(dns_name, "bastion_dns_name")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(fqdn_at(props, "/dnsName"), "bastion_dns_name")
             }
             // Classic CDN endpoints: stopped/deleting endpoints do not serve traffic, so they are
             // ignored. Custom domains may be returned either nested (`properties.hostName`) or flat.
             "microsoft.cdn/profiles/endpoints" => {
-                if str_prop(&row.properties, &["resourceState"]).is_some_and(|s| {
+                if str_at(props, "/resourceState").is_some_and(|s| {
                     s.eq_ignore_ascii_case("Stopped") || s.eq_ignore_ascii_case("Deleting")
                 }) {
                     continue;
                 }
-                let mut hosts = Vec::new();
-                if let Some(arr) = row
-                    .properties
-                    .get("customDomains")
-                    .and_then(Value::as_array)
-                {
-                    for cd in arr {
-                        let h = cd
+                let custom = array_at(props, "/customDomains")
+                    .iter()
+                    .filter_map(|domain| {
+                        domain
                             .pointer("/properties/hostName")
-                            .or_else(|| cd.get("hostName"))
+                            .or_else(|| domain.get("hostName"))
                             .and_then(Value::as_str)
-                            .and_then(normalize_fqdn);
-                        if let Some(host) = h {
-                            hosts.push((host, "cdn_custom_domain"));
-                        }
-                    }
-                }
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    hosts.push((host, "cdn_endpoint_hostname"));
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
+                            .and_then(normalize_fqdn)
+                    })
+                    .map(|h| (h, "cdn_custom_domain"));
+                let default = fqdn_at(props, "/hostName").map(|h| (h, "cdn_endpoint_hostname"));
+                Some(custom.chain(default).collect())
             }
-            // Azure Managed Grafana: public unless `publicNetworkAccess = Disabled`.
             "microsoft.dashboard/grafana" => {
-                if is_public_access_disabled(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) = str_prop(&row.properties, &["endpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "managed_grafana_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(url_host_at(props, "/endpoint"), "managed_grafana_endpoint")
             }
-            // Azure Batch: hidden when public access is disabled or the account-level network
-            // profile defaults to Deny (see `batch_allows_internet`).
-            "microsoft.batch/batchaccounts" => {
-                if is_public_access_disabled(&row.properties)
-                    || !batch_allows_internet(&row.properties)
-                {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) =
-                    str_prop(&row.properties, &["accountEndpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "batch_account_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            // Service Fabric: the management endpoint is only exposed when it resolves to a public
-            // host; private IP literals are dropped later by `emit_fqdn_records`.
-            "microsoft.servicefabric/clusters" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["managementEndpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "service_fabric_management_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            "microsoft.communication/communicationservices" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "communication_services_hostname")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            // AKS: the API server FQDN is public unless the cluster is private or `authorizedIPRanges`
-            // excludes the internet (see `aks_allows_internet`).
+            "microsoft.batch/batchaccounts" => single(
+                url_host_at(props, "/accountEndpoint"),
+                "batch_account_endpoint",
+            ),
+            // Private IP literals (VNet-internal clusters) are dropped by `emit_fqdn_records`.
+            "microsoft.servicefabric/clusters" => single(
+                url_host_at(props, "/managementEndpoint"),
+                "service_fabric_management_endpoint",
+            ),
+            "microsoft.communication/communicationservices" => single(
+                fqdn_at(props, "/hostName"),
+                "communication_services_hostname",
+            ),
             "microsoft.containerservice/managedclusters" => {
-                if !aks_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(fqdn) = str_prop(&row.properties, &["fqdn"]).and_then(normalize_fqdn) {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(fqdn, "aks_api_server_fqdn")],
-                        None,
-                        Some("aks_api_server".to_owned()),
-                        dns,
-                        &mut records,
-                    );
-                }
+                details = Some("aks_api_server".to_owned());
+                single(fqdn_at(props, "/fqdn"), "aks_api_server_fqdn")
             }
             // Azure Container Instances: only groups with a *Public* IP address type are exposed.
             // They are reported by FQDN (DNS names pointing at the IP plus the `dnsNameLabel` FQDN);
             // when no name exists, a bare-IP fallback record is emitted instead. The IP is claimed
             // in both cases so the Direct Public IP enumerator does not duplicate it.
             "microsoft.containerinstance/containergroups" => {
-                let is_public = row
-                    .properties
-                    .pointer("/ipAddress/type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("Public"));
-                if !is_public {
+                if !str_at(props, "/ipAddress/type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Public"))
+                {
                     continue;
                 }
-                let ip = row
-                    .properties
-                    .pointer("/ipAddress/ip")
-                    .and_then(Value::as_str)
+                let ip = str_at(props, "/ipAddress/ip")
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let mut hosts = Vec::new();
-                if let Some(ip_ref) = ip.as_deref() {
-                    claimed_ip_addrs.insert(ip_ref.to_ascii_lowercase());
-                    hosts.extend(dns.fqdns_for_ip(ip_ref));
+                if let Some(ip) = &ip {
+                    claimed_ip_addrs.insert(ip.to_ascii_lowercase());
+                    hosts.extend(dns.fqdns_for_ip(ip));
                 }
-                if let Some(fqdn) = row
-                    .properties
-                    .pointer("/ipAddress/fqdn")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_fqdn)
-                {
-                    hosts.push((fqdn, "aci_fqdn"));
-                }
-                let aci_ports = extract_aci_ports(&row.properties);
+                hosts.extend(fqdn_at(props, "/ipAddress/fqdn").map(|h| (h, "aci_fqdn")));
                 // Non-running groups are still reported, but annotated with their state.
-                let aci_state_note = row
-                    .properties
-                    .pointer("/instanceView/state")
-                    .and_then(Value::as_str)
+                details = str_at(props, "/instanceView/state")
                     .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Running"))
                     .map(|s| format!("state={s}"));
-                if !hosts.is_empty() {
-                    emit_fqdn_records(ctx, &row, hosts, ip, aci_state_note, dns, &mut records);
-                } else if let Some(ip_val) = ip {
-                    let detail = join_details(
-                        Some("aci_no_fqdn_found".to_owned()),
-                        aci_state_note.as_deref(),
-                    );
-                    records.push(ExposureRecord {
-                        endpoint: ip_val.clone(),
-                        endpoint_kind: EndpointKind::PublicIpFallback,
-                        fqdn: None,
-                        fqdn_source: None,
-                        public_ip: Some(ip_val),
-                        port: aci_ports,
-                        category: ExposureCategory::PaasPublicEndpoint,
-                        tenant_id: row.tenant_id.clone(),
-                        subscription_id: row.subscription_id.clone(),
-                        subscription_name: ctx.subscription_name(&row.subscription_id),
-                        resource_group: row.resource_group.clone(),
-                        resource_type: row.resource_type.clone(),
-                        resource_kind: format_resource_kind(
-                            &row.resource_type,
-                            row.kind.as_deref(),
-                        ),
-                        resource_name: row.name.clone(),
-                        resource_id: row.id.clone(),
-                        location: row.location.clone(),
-                        details: detail,
-                        tls: None,
-                        backed_by_nva_firewall: false,
-                    });
+                if hosts.is_empty() {
+                    if let Some(ip) = ip {
+                        records.push(ExposureRecord {
+                            endpoint: ip.clone(),
+                            endpoint_kind: EndpointKind::PublicIpFallback,
+                            public_ip: Some(ip),
+                            port: extract_aci_ports(props),
+                            details: join_details(
+                                Some("aci_no_fqdn_found".to_owned()),
+                                details.as_deref(),
+                            ),
+                            ..record_template(ctx, &row)
+                        });
+                    }
+                    None
+                } else {
+                    public_ip = ip;
+                    Some(hosts)
                 }
             }
             // Traffic Manager: a DNS-level load balancer, always public by design. Besides emitting
             // the profile FQDN it records every enabled endpoint in `tm_index`, so other enumerators
             // can attach this FQDN to the Public IP / host that backs an endpoint. Disabled profiles
-            // and endpoints are ignored since they do not answer DNS queries.
+            // are ignored since they do not answer DNS queries.
             "microsoft.network/trafficmanagerprofiles" => {
-                if str_prop(&row.properties, &["profileStatus"])
+                if str_at(props, "/profileStatus")
                     .is_some_and(|s| s.eq_ignore_ascii_case("Disabled"))
                 {
                     continue;
                 }
-                let Some(tm_fqdn) = row
-                    .properties
-                    .pointer("/dnsConfig/fqdn")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_fqdn)
-                else {
+                let Some(tm_fqdn) = fqdn_at(props, "/dnsConfig/fqdn") else {
                     continue;
                 };
-
-                if let Some(endpoints) = row.properties.get("endpoints").and_then(Value::as_array) {
-                    for ep in endpoints {
-                        let ep_props = ep.get("properties").unwrap_or(ep);
-                        if ep_props
-                            .get("endpointStatus")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| s.eq_ignore_ascii_case("Disabled"))
-                        {
-                            continue;
-                        }
-                        if let Some(res_id) =
-                            ep_props.get("targetResourceId").and_then(Value::as_str)
-                        {
-                            tm_index.insert_resource_target(res_id, &tm_fqdn);
-                        }
-                        if let Some(target) = ep_props.get("target").and_then(Value::as_str) {
-                            tm_index.insert_host_target(target, &tm_fqdn);
-                        }
-                    }
-                }
-
-                emit_fqdn_records(
-                    ctx,
-                    &row,
-                    vec![(tm_fqdn, "traffic_manager_fqdn")],
-                    None,
-                    None,
-                    dns,
-                    &mut records,
-                );
+                tm_index.insert_endpoints(array_at(props, "/endpoints"), &tm_fqdn);
+                Some(vec![(tm_fqdn, "traffic_manager_fqdn")])
             }
-            // Storage account: custom domain, static-website and blob endpoints. (ARG already dropped
-            // accounts with public access disabled / default-deny firewall.) The ARG-derived
-            // hint flags "private endpoint present but public still open" and "ACL rules ignored".
             "microsoft.storage/storageaccounts" => {
-                let mut hosts = Vec::new();
-                if let Some(custom) = row
-                    .properties
-                    .pointer("/customDomain/name")
-                    .and_then(Value::as_str)
-                    .and_then(normalize_fqdn)
-                {
-                    hosts.push((custom, "storage_custom_domain"));
-                }
-                if let Some(web) = row
-                    .properties
-                    .pointer("/primaryEndpoints/web")
-                    .and_then(Value::as_str)
-                    .and_then(extract_host)
-                {
-                    hosts.push((web, "storage_static_website"));
-                }
-                if let Some(blob) = row
-                    .properties
-                    .pointer("/primaryEndpoints/blob")
-                    .and_then(Value::as_str)
-                    .and_then(extract_host)
-                {
-                    hosts.push((blob, "storage_blob_endpoint"));
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, base_note(), dns, &mut records);
+                details = join_details(details, build_public_misconfig_hint(props).as_deref());
+                Some(present([
+                    (
+                        fqdn_at(props, "/customDomain/name"),
+                        "storage_custom_domain",
+                    ),
+                    (
+                        url_host_at(props, "/primaryEndpoints/web"),
+                        "storage_static_website",
+                    ),
+                    (
+                        url_host_at(props, "/primaryEndpoints/blob"),
+                        "storage_blob_endpoint",
+                    ),
+                ]))
             }
             "microsoft.keyvault/vaults" => {
-                if let Some(host) = str_prop(&row.properties, &["vaultUri"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "key_vault_uri")],
-                        None,
-                        base_note(),
-                        dns,
-                        &mut records,
-                    );
-                }
+                details = join_details(details, build_public_misconfig_hint(props).as_deref());
+                single(url_host_at(props, "/vaultUri"), "key_vault_uri")
             }
             "microsoft.containerregistry/registries" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["loginServer"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "acr_login_server")],
-                        None,
-                        base_note(),
-                        dns,
-                        &mut records,
-                    );
-                }
+                details = join_details(details, build_public_misconfig_hint(props).as_deref());
+                single(fqdn_at(props, "/loginServer"), "acr_login_server")
             }
-            // Relational databases. ARG dropped servers in a delegated subnet or with public access
-            // disabled; the server firewall rules (ARM child resource) are reflected in `fw_note`
-            // (`Blocked` rows never get here).
             "microsoft.sql/servers"
             | "microsoft.dbforpostgresql/flexibleservers"
             | "microsoft.dbforpostgresql/servers"
             | "microsoft.dbformysql/flexibleservers"
             | "microsoft.dbformysql/servers" => {
-                if let Some(host) = str_prop(&row.properties, &["fullyQualifiedDomainName"])
-                    .and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "database_fqdn")],
-                        None,
-                        fw_note.map(str::to_owned),
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(fqdn_at(props, "/fullyQualifiedDomainName"), "database_fqdn")
             }
-            // Cosmos DB: the VNet filter and IP rules are inline in ARG (see `cosmos_allows_internet`).
             "microsoft.documentdb/databaseaccounts" => {
-                if !cosmos_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) =
-                    str_prop(&row.properties, &["documentEndpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "cosmos_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(url_host_at(props, "/documentEndpoint"), "cosmos_endpoint")
             }
-            // Azure Cache for Redis: ARM firewall result is in `fw_note`; no rules at all means open.
-            "microsoft.cache/redis" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "redis_hostname")],
-                        None,
-                        fw_note.map(str::to_owned),
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
+            "microsoft.cache/redis" => single(fqdn_at(props, "/hostName"), "redis_hostname"),
             // Azure AI Foundry / OpenAI / Cognitive Services accounts; `kind` tells the API family.
             "microsoft.cognitiveservices/accounts" => {
-                if let Some(host) = str_prop(&row.properties, &["endpoint"]).and_then(extract_host)
-                {
-                    let detail = row.kind.as_deref().map(|k| format!("kind={k}"));
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "cognitive_services_endpoint")],
-                        None,
-                        detail,
-                        dns,
-                        &mut records,
-                    );
-                }
+                details = row.kind.as_deref().map(|k| format!("kind={k}"));
+                single(
+                    url_host_at(props, "/endpoint"),
+                    "cognitive_services_endpoint",
+                )
             }
             // Azure AI Search: the endpoint is derived rather than read from ARG; it is always
-            // `<service-name>.search.windows.net`. Hidden when IP rules exclude the internet.
+            // `<service-name>.search.windows.net`.
             "microsoft.search/searchservices" => {
-                if !search_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
                 let host = format!("{}.search.windows.net", row.name.to_ascii_lowercase());
-                emit_fqdn_records(
-                    ctx,
-                    &row,
-                    vec![(host, "ai_search_endpoint")],
-                    None,
-                    None,
-                    dns,
-                    &mut records,
-                );
+                Some(vec![(host, "ai_search_endpoint")])
             }
             // SignalR Service / Web PubSub share the same `hostName` shape.
             "microsoft.signalrservice/signalr" | "microsoft.signalrservice/webpubsub" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "signalr_hostname")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(fqdn_at(props, "/hostName"), "signalr_hostname")
             }
-            // Service Bus / Event Hubs / Relay namespaces: the network rule set is an ARM child
-            // resource, so the verdict comes from `firewall_decisions` (via `fw_note`).
             "microsoft.servicebus/namespaces"
             | "microsoft.eventhub/namespaces"
-            | "microsoft.relay/namespaces" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["serviceBusEndpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "messaging_endpoint")],
-                        None,
-                        fw_note.map(str::to_owned),
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            // App Configuration stores expose a single `endpoint`.
+            | "microsoft.relay/namespaces" => single(
+                url_host_at(props, "/serviceBusEndpoint"),
+                "messaging_endpoint",
+            ),
             "microsoft.appconfiguration/configurationstores" => {
-                if let Some(host) = str_prop(&row.properties, &["endpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "app_config_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(url_host_at(props, "/endpoint"), "app_config_endpoint")
             }
-            // SQL Managed Instance: only the public data endpoint (TCP:3342) is reported, and only
-            // when `publicDataEndpointEnabled` is explicitly true.
-            "microsoft.sql/managedinstances" => {
-                let public_enabled = row
-                    .properties
-                    .get("publicDataEndpointEnabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if !public_enabled {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) = str_prop(&row.properties, &["fullyQualifiedDomainName"])
-                    .and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "sql_managed_instance_public_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
+            // Only the public data endpoint (TCP:3342) of a managed instance is of interest.
+            "microsoft.sql/managedinstances" => single(
+                sql_mi_public_host(props),
+                "sql_managed_instance_public_endpoint",
+            ),
             // Cosmos DB for MongoDB vCore: the host is parsed out of the connection string.
-            "microsoft.documentdb/mongoclusters" => {
-                if let Some(host) = str_prop(&row.properties, &["connectionString"])
-                    .and_then(extract_host_from_connection_string)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "cosmos_mongo_cluster_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
+            "microsoft.documentdb/mongoclusters" => single(
+                str_at(props, "/connectionString").and_then(extract_host_from_connection_string),
+                "cosmos_mongo_cluster_endpoint",
+            ),
             // Azure Cache for Redis Enterprise / Managed Redis.
             "microsoft.cache/redisenterprise" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "redis_enterprise_hostname")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(fqdn_at(props, "/hostName"), "redis_enterprise_hostname")
             }
-            // Event Grid topics/domains/namespaces: inline `inboundIpRules` (see `event_grid_allows_internet`).
             "microsoft.eventgrid/topics"
             | "microsoft.eventgrid/domains"
             | "microsoft.eventgrid/namespaces" => {
-                if !event_grid_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) = str_prop(&row.properties, &["endpoint"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "event_grid_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
+                single(url_host_at(props, "/endpoint"), "event_grid_endpoint")
             }
-            // IoT Hub: inline network rule sets / legacy IP filters (see `iothub_allows_internet`).
-            "microsoft.devices/iothubs" => {
-                if !iothub_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                if let Some(host) =
-                    str_prop(&row.properties, &["hostName"]).and_then(normalize_fqdn)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "iot_hub_hostname")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            "microsoft.databricks/workspaces" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["workspaceUrl"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "databricks_workspace_url")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            // Synapse: three endpoints (web/dev/SQL); the SQL one is reported on TCP:1433 (see
-            // `default_port_for_paas`). Workspace firewall rules come from the ARM check (`fw_note`).
-            "microsoft.synapse/workspaces" => {
-                let mut hosts = Vec::new();
-                for (pointer, src) in [
-                    ("/connectivityEndpoints/web", "synapse_web_endpoint"),
-                    ("/connectivityEndpoints/dev", "synapse_dev_endpoint"),
-                    ("/connectivityEndpoints/sql", "synapse_sql_endpoint"),
-                ] {
-                    if let Some(h) = row
-                        .properties
-                        .pointer(pointer)
-                        .and_then(Value::as_str)
-                        .and_then(extract_host)
-                    {
-                        hosts.push((h, src));
-                    }
-                }
-                emit_fqdn_records(
-                    ctx,
-                    &row,
-                    hosts,
-                    None,
-                    fw_note.map(str::to_owned),
-                    dns,
-                    &mut records,
-                );
-            }
-            // Azure Data Explorer (Kusto): inline `allowedIpRangeList` (see `kusto_allows_internet`);
-            // both the query and the ingestion URIs are public names.
-            "microsoft.kusto/clusters" => {
-                if !kusto_allows_internet(&row.properties) {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                let mut hosts = Vec::new();
-                if let Some(h) = str_prop(&row.properties, &["uri"]).and_then(extract_host) {
-                    hosts.push((h, "kusto_uri"));
-                }
-                if let Some(h) =
-                    str_prop(&row.properties, &["dataIngestionUri"]).and_then(extract_host)
-                {
-                    hosts.push((h, "kusto_ingestion_uri"));
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
-            }
-            // HDInsight: a cluster with Private Link enabled and outbound-only resource-provider
-            // connection has no public inbound endpoints. Otherwise only the HTTPS connectivity
-            // endpoints are reported.
-            "microsoft.hdinsight/clusters" => {
-                let is_private_only = row
-                    .properties
-                    .pointer("/networkProperties/privateLink")
-                    .and_then(Value::as_str)
-                    .is_some_and(|v| v.eq_ignore_ascii_case("Enabled"))
-                    && row
-                        .properties
-                        .pointer("/networkProperties/resourceProviderConnection")
-                        .and_then(Value::as_str)
-                        .is_some_and(|v| v.eq_ignore_ascii_case("Outbound"));
-                if is_private_only {
-                    skipped_firewall += 1;
-                    continue;
-                }
-                let mut hosts = Vec::new();
-                if let Some(eps) = row
-                    .properties
-                    .get("connectivityEndpoints")
-                    .and_then(Value::as_array)
-                {
-                    for ep in eps {
-                        let proto = ep.get("protocol").and_then(Value::as_str).unwrap_or("");
-                        if proto.eq_ignore_ascii_case("HTTPS")
-                            && let Some(loc) = ep
-                                .get("location")
-                                .and_then(Value::as_str)
-                                .and_then(extract_host)
-                        {
-                            hosts.push((loc, "hdinsight_https_endpoint"));
-                        }
-                    }
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
-            }
+            "microsoft.devices/iothubs" => single(fqdn_at(props, "/hostName"), "iot_hub_hostname"),
+            "microsoft.databricks/workspaces" => single(
+                url_host_at(props, "/workspaceUrl"),
+                "databricks_workspace_url",
+            ),
+            // The SQL endpoint is reported on TCP:1433 (see `default_port_for_paas`).
+            "microsoft.synapse/workspaces" => Some(present([
+                (
+                    url_host_at(props, "/connectivityEndpoints/web"),
+                    "synapse_web_endpoint",
+                ),
+                (
+                    url_host_at(props, "/connectivityEndpoints/dev"),
+                    "synapse_dev_endpoint",
+                ),
+                (
+                    url_host_at(props, "/connectivityEndpoints/sql"),
+                    "synapse_sql_endpoint",
+                ),
+            ])),
+            // Azure Data Explorer: both the query and the ingestion URIs are public names.
+            "microsoft.kusto/clusters" => Some(present([
+                (url_host_at(props, "/uri"), "kusto_uri"),
+                (
+                    url_host_at(props, "/dataIngestionUri"),
+                    "kusto_ingestion_uri",
+                ),
+            ])),
+            // HDInsight: only the HTTPS connectivity endpoints are reported.
+            "microsoft.hdinsight/clusters" => Some(
+                array_at(props, "/connectivityEndpoints")
+                    .iter()
+                    .filter(|ep| {
+                        str_at(ep, "/protocol").is_some_and(|p| p.eq_ignore_ascii_case("HTTPS"))
+                    })
+                    .filter_map(|ep| url_host_at(ep, "/location"))
+                    .map(|h| (h, "hdinsight_https_endpoint"))
+                    .collect(),
+            ),
             // Azure ML managed online endpoints: reported via their scoring URI.
-            "microsoft.machinelearningservices/workspaces/onlineendpoints" => {
-                if let Some(host) =
-                    str_prop(&row.properties, &["scoringUri"]).and_then(extract_host)
-                {
-                    emit_fqdn_records(
-                        ctx,
-                        &row,
-                        vec![(host, "azure_ml_scoring_endpoint")],
-                        None,
-                        None,
-                        dns,
-                        &mut records,
-                    );
-                }
-            }
-            // Microsoft Purview: catalog and scan endpoints.
-            "microsoft.purview/accounts" => {
-                let mut hosts = Vec::new();
-                for (pointer, src) in [
-                    ("/endpoints/catalog", "purview_catalog_endpoint"),
-                    ("/endpoints/scan", "purview_scan_endpoint"),
-                ] {
-                    if let Some(h) = row
-                        .properties
-                        .pointer(pointer)
-                        .and_then(Value::as_str)
-                        .and_then(extract_host)
-                    {
-                        hosts.push((h, src));
-                    }
-                }
-                emit_fqdn_records(ctx, &row, hosts, None, None, dns, &mut records);
-            }
+            "microsoft.machinelearningservices/workspaces/onlineendpoints" => single(
+                url_host_at(props, "/scoringUri"),
+                "azure_ml_scoring_endpoint",
+            ),
+            "microsoft.purview/accounts" => Some(present([
+                (
+                    url_host_at(props, "/endpoints/catalog"),
+                    "purview_catalog_endpoint",
+                ),
+                (
+                    url_host_at(props, "/endpoints/scan"),
+                    "purview_scan_endpoint",
+                ),
+            ])),
             // Types matched by the ARG queries but not handled above produce no record.
-            _ => {}
+            _ => None,
+        };
+        if let Some(hosts) = hosts {
+            emit_fqdn_records(ctx, &row, hosts, public_ip, details, dns, &mut records);
         }
     }
 
@@ -1466,9 +850,7 @@ pub fn process_paas_rows(
 fn join_details(base: Option<String>, extra: Option<&str>) -> Option<String> {
     match (base, extra) {
         (Some(b), Some(e)) => Some(format!("{b}, {e}")),
-        (Some(b), None) => Some(b),
-        (None, Some(e)) => Some(e.to_owned()),
-        (None, None) => None,
+        (base, extra) => base.or_else(|| extra.map(str::to_owned)),
     }
 }
 
@@ -1479,21 +861,36 @@ fn join_details(base: Option<String>, extra: Option<&str>) -> Option<String> {
 /// (`hasPrivateEndpoint`, `hasIgnoredAclRules`); returns `None` when neither is set.
 fn build_public_misconfig_hint(props: &Value) -> Option<String> {
     let mut notes = Vec::new();
-    if props
-        .get("hasPrivateEndpoint")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if flag(props, "/hasPrivateEndpoint") {
         notes.push("Private Endpoint present but public access still open");
     }
-    if props
-        .get("hasIgnoredAclRules")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if flag(props, "/hasIgnoredAclRules") {
         notes.push("IP/VNet rules ignored because defaultAction=Allow");
     }
     (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// A record carrying everything the rows of one PaaS resource share; callers fill in the endpoint.
+fn record_template(ctx: &EnumerationContext, row: &PaasRow) -> ExposureRecord {
+    ExposureRecord {
+        endpoint: String::new(),
+        endpoint_kind: EndpointKind::Fqdn,
+        fqdn: None,
+        fqdn_source: None,
+        public_ip: None,
+        port: None,
+        category: ExposureCategory::PaasPublicEndpoint,
+        subscription_id: row.subscription_id.clone(),
+        subscription_name: ctx.subscription_name(&row.subscription_id),
+        resource_group: row.resource_group.clone(),
+        resource_type: row.resource_type.clone(),
+        resource_kind: format_resource_kind(&row.resource_type, row.kind.as_deref()),
+        resource_name: row.name.clone(),
+        resource_id: row.id.clone(),
+        details: None,
+        tls: None,
+        backed_by_nva_firewall: false,
+    }
 }
 
 /// Turns the endpoint host names found for one PaaS resource into `ExposureRecord`s.
@@ -1512,46 +909,33 @@ fn build_public_misconfig_hint(props: &Value) -> Option<String> {
 fn emit_fqdn_records(
     ctx: &EnumerationContext,
     row: &PaasRow,
-    hosts: Vec<(String, &'static str)>,
+    hosts: Hosts,
     public_ip: Option<String>,
     details: Option<String>,
     dns: &DnsIndex,
     records: &mut Vec<ExposureRecord>,
 ) {
-    let sub_name = ctx.subscription_name(&row.subscription_id);
-    let resource_kind = format_resource_kind(&row.resource_type, row.kind.as_deref());
-    let rtype_lower = row.resource_type.to_ascii_lowercase();
-    let dynamic_port = if rtype_lower == "microsoft.containerinstance/containergroups" {
-        extract_aci_ports(&row.properties)
-    } else {
-        None
+    let rtype = row.resource_type.to_ascii_lowercase();
+    let aci_ports = (rtype == "microsoft.containerinstance/containergroups")
+        .then(|| extract_aci_ports(&row.properties))
+        .flatten();
+    let template = ExposureRecord {
+        public_ip,
+        ..record_template(ctx, row)
     };
 
     // Builds one record; `source` also selects the port for the handful of multi-endpoint types.
-    let mut push_record = |fqdn: String, source: &'static str, detail: Option<String>| {
-        let port = dynamic_port
+    let mut push_record = |fqdn: String, source: &'static str, details: Option<String>| {
+        let port = aci_ports
             .clone()
-            .or_else(|| Some(default_port_for_paas(&rtype_lower, source).to_owned()));
+            .or_else(|| Some(default_port_for_paas(&rtype, source).to_owned()));
         records.push(ExposureRecord {
             endpoint: fqdn.clone(),
-            endpoint_kind: EndpointKind::Fqdn,
             fqdn: Some(fqdn),
             fqdn_source: Some(source.to_owned()),
-            public_ip: public_ip.clone(),
             port,
-            category: ExposureCategory::PaasPublicEndpoint,
-            tenant_id: row.tenant_id.clone(),
-            subscription_id: row.subscription_id.clone(),
-            subscription_name: sub_name.clone(),
-            resource_group: row.resource_group.clone(),
-            resource_type: row.resource_type.clone(),
-            resource_kind: resource_kind.clone(),
-            resource_name: row.name.clone(),
-            resource_id: row.id.clone(),
-            location: row.location.clone(),
-            details: detail,
-            tls: None,
-            backed_by_nva_firewall: false,
+            details,
+            ..template.clone()
         });
     };
 
@@ -1568,11 +952,9 @@ fn emit_fqdn_records(
         // A host that was already seen still contributes its CNAME aliases (deduplicated via `seen`).
         for alias in dns.cname_aliases_for(&host) {
             if seen.insert(alias.clone()) {
-                let alias_detail = match &details {
-                    Some(d) => Some(format!("{d}, cname_to={host}")),
-                    None => Some(format!("cname_to={host}")),
-                };
-                push_record(alias, "azure_dns_cname", alias_detail);
+                let cname_to = format!("cname_to={host}");
+                let alias_details = join_details(details.clone(), Some(&cname_to));
+                push_record(alias, "azure_dns_cname", alias_details);
             }
         }
     }
@@ -1590,20 +972,15 @@ fn emit_fqdn_records(
 /// Returns a sorted, de-duplicated, comma-separated `PROTO:PORT` list (protocol defaults to TCP),
 /// or `None` when no valid port entry exists.
 fn extract_aci_ports(props: &Value) -> Option<String> {
-    let arr = props
-        .pointer("/ipAddress/ports")
-        .and_then(Value::as_array)?;
-    let mut set = BTreeSet::new();
-    for item in arr {
-        if let Some(p) = item.get("port").and_then(Value::as_u64) {
-            let proto = item
-                .get("protocol")
-                .and_then(Value::as_str)
-                .unwrap_or("TCP");
-            set.insert(format_proto_port(proto, &p.to_string()));
-        }
-    }
-    (!set.is_empty()).then(|| set.into_iter().collect::<Vec<_>>().join(", "))
+    let ports = array_at(props, "/ipAddress/ports")
+        .iter()
+        .filter_map(|item| {
+            let port = item.get("port").and_then(Value::as_u64)?;
+            let protocol = str_at(item, "/protocol").unwrap_or("TCP");
+            Some(format_proto_port(protocol, &port.to_string()))
+        })
+        .collect::<BTreeSet<_>>();
+    join_ports(&ports)
 }
 
 /// Returns the standard exposed service port(s) in consistent `PROTO:PORT` format.
@@ -1622,7 +999,7 @@ fn default_port_for_paas(resource_type_lower: &str, source: &str) -> &'static st
             "TCP:5432"
         }
         "microsoft.dbformysql/flexibleservers" | "microsoft.dbformysql/servers" => "TCP:3306",
-        "microsoft.documentdb/mongoclusters" => "TCP:10255",
+        "microsoft.documentdb/mongoclusters" => "TCP:10260",
         "microsoft.cache/redis" => "TCP:6380",
         "microsoft.cache/redisenterprise" => "TCP:10000",
         "microsoft.servicefabric/clusters" => "TCP:19080",
@@ -1634,55 +1011,161 @@ fn default_port_for_paas(resource_type_lower: &str, source: &str) -> &'static st
     }
 }
 
+/// `true` when the ARG row is of `resource_type` (case-insensitive).
+fn is_type(row: &Value, resource_type: &str) -> bool {
+    str_at(row, "/type").is_some_and(|t| t.eq_ignore_ascii_case(resource_type))
+}
+
+/// Normalized IDs of the ARG rows of `resource_type` that satisfy `predicate`.
+fn ids_where(
+    rows: &[Value],
+    resource_type: &str,
+    predicate: impl Fn(&Value) -> bool,
+) -> HashSet<String> {
+    rows.iter()
+        .filter(|row| is_type(row, resource_type) && predicate(row))
+        .filter_map(|row| str_at(row, "/id"))
+        .map(normalize_resource_id)
+        .collect()
+}
+
 /// Collects normalized ARM IDs of App Service Environments configured with an Internal Load Balancer (ILB ASE).
 ///
 /// `internalLoadBalancingMode` is `None` (or `0`) for an external ASE; any other non-empty value
 /// (`Web`, `Publishing`, `Web, Publishing`, ...) puts at least part of the ASE behind an ILB, which
 /// this inventory treats as private.
 fn collect_internal_ase_ids(web_compute_rows: &[Value]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for val in web_compute_rows {
-        if val
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("microsoft.web/hostingenvironments"))
-            && val
-                .pointer("/properties/internalLoadBalancingMode")
-                .and_then(Value::as_str)
+    ids_where(
+        web_compute_rows,
+        "microsoft.web/hostingenvironments",
+        |ase| {
+            str_at(ase, "/properties/internalLoadBalancingMode")
                 .map(str::trim)
                 .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("None") && m != "0")
-            && let Some(id) = val.get("id").and_then(Value::as_str)
-        {
-            ids.insert(normalize_resource_id(id));
-        }
-    }
-    ids
+        },
+    )
 }
 
 /// `true` when `properties.publicNetworkAccess` is explicitly `Disabled` (case-insensitive).
 /// A missing value means the service default, which is public.
 fn is_public_access_disabled(props: &Value) -> bool {
-    str_prop(props, &["publicNetworkAccess"]).is_some_and(|v| v.eq_ignore_ascii_case("Disabled"))
+    str_at(props, "/publicNetworkAccess").is_some_and(|v| v.eq_ignore_ascii_case("Disabled"))
 }
 
-/// Walks `keys` through nested JSON objects and returns the string at the end, if any.
-fn str_prop<'a>(props: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    let mut cur = props;
-    for key in keys {
-        cur = cur.get(*key)?;
+/// `true` for a Web App / slot that is private whatever its access restrictions say: public
+/// network access disabled, or hosted in an ILB App Service Environment.
+fn is_private_web_app(props: &Value, internal_ases: &HashSet<String>) -> bool {
+    is_public_access_disabled(props)
+        || str_at(props, "/hostingEnvironmentProfile/id")
+            .is_some_and(|id| internal_ases.contains(&normalize_resource_id(id)))
+}
+
+/// Whether the network settings carried by the ARG row itself keep internet clients out.
+///
+/// API Management is not covered: its check needs the subnet NSG and runs after its Public IPs
+/// have been claimed (see [`process_paas_rows`]).
+fn is_restricted_inline(
+    resource_type_lower: &str,
+    props: &Value,
+    internal_ases: &HashSet<String>,
+    internal_aca_envs: &HashSet<String>,
+) -> bool {
+    match resource_type_lower {
+        "microsoft.web/sites" | "microsoft.web/sites/slots" => {
+            is_private_web_app(props, internal_ases)
+        }
+        "microsoft.web/staticsites" | "microsoft.dashboard/grafana" => {
+            is_public_access_disabled(props)
+        }
+        "microsoft.app/containerapps" => !container_app_allows_internet(props, internal_aca_envs),
+        "microsoft.batch/batchaccounts" => {
+            is_public_access_disabled(props) || !batch_allows_internet(props)
+        }
+        "microsoft.containerservice/managedclusters" => !aks_allows_internet(props),
+        "microsoft.documentdb/databaseaccounts" => !cosmos_allows_internet(props),
+        "microsoft.search/searchservices" => !search_allows_internet(props),
+        "microsoft.eventgrid/topics"
+        | "microsoft.eventgrid/domains"
+        | "microsoft.eventgrid/namespaces" => !event_grid_allows_internet(props),
+        "microsoft.devices/iothubs" => !iothub_allows_internet(props),
+        "microsoft.kusto/clusters" => !kusto_allows_internet(props),
+        "microsoft.sql/managedinstances" => !flag(props, "/publicDataEndpointEnabled"),
+        // Private Link with an outbound-only resource-provider connection leaves no public inbound.
+        "microsoft.hdinsight/clusters" => {
+            str_at(props, "/networkProperties/privateLink")
+                .is_some_and(|v| v.eq_ignore_ascii_case("Enabled"))
+                && str_at(props, "/networkProperties/resourceProviderConnection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("Outbound"))
+        }
+        _ => false,
     }
-    cur.as_str()
+}
+
+/// Endpoint host names of one resource, each with its `fqdn_source` label.
+type Hosts = Vec<(String, &'static str)>;
+
+/// The host name stored at `pointer`, normalized.
+fn fqdn_at(props: &Value, pointer: &str) -> Option<String> {
+    str_at(props, pointer).and_then(normalize_fqdn)
+}
+
+/// The host of the URL (or bare host) stored at `pointer`.
+fn url_host_at(props: &Value, pointer: &str) -> Option<String> {
+    str_at(props, pointer).and_then(extract_host)
+}
+
+/// Public data endpoint of a SQL managed instance, `<name>.public.<zone>...`, derived from
+/// `fullyQualifiedDomainName` (`<name>.<zone>...`), which is the VNet-only endpoint.
+fn sql_mi_public_host(props: &Value) -> Option<String> {
+    let private = fqdn_at(props, "/fullyQualifiedDomainName")?;
+    let (name, zone) = private.split_once('.')?;
+    Some(format!("{name}.public.{zone}"))
+}
+
+/// Labels the only endpoint of a resource; `None` (emit nothing) when it has none.
+fn single(host: Option<String>, source: &'static str) -> Option<Hosts> {
+    host.map(|h| vec![(h, source)])
+}
+
+/// Keeps the endpoints that are present, in order.
+fn present<const N: usize>(endpoints: [(Option<String>, &'static str); N]) -> Hosts {
+    endpoints
+        .into_iter()
+        .filter_map(|(host, source)| host.map(|h| (h, source)))
+        .collect()
+}
+
+/// Every name bound to a Web App: `hostNames` (the default `*.azurewebsites.net` name plus custom
+/// domains), or `defaultHostName` alone when that list is missing or empty.
+fn web_app_hosts(props: &Value) -> Hosts {
+    let default_host = fqdn_at(props, "/defaultHostName");
+    let mut hosts: Hosts = array_at(props, "/hostNames")
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(normalize_fqdn)
+        .map(|h| {
+            let source = if default_host.as_ref() == Some(&h) {
+                "app_service_default_hostname"
+            } else {
+                "app_service_custom_domain"
+            };
+            (h, source)
+        })
+        .collect();
+    if hosts.is_empty()
+        && let Some(default_host) = default_host
+    {
+        hosts.push((default_host, "app_service_default_hostname"));
+    }
+    hosts
 }
 
 /// Extracts and normalizes a hostname from a full URL (`https://foo.example.com:443/path`) or bare host.
 ///
 /// Strips the scheme, path, userinfo (`user:pass@`) and port, then lowercases and removes a trailing dot.
 /// Bracketed IPv6 literals are not supported (the text before the first `:` is used).
-pub fn extract_host(url_or_host: &str) -> Option<String> {
+fn extract_host(url_or_host: &str) -> Option<String> {
     let trimmed = url_or_host.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
     let authority = without_scheme.split('/').next()?;
     let without_creds = authority
@@ -1704,34 +1187,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_paas_row_by_moving_fields_and_rejects_malformed_rows() {
-        let row = PaasRow::from_value(serde_json::json!({
-            "id": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Web/sites/app",
-            "name": "app",
-            "type": "microsoft.web/sites",
-            "kind": null,
-            "subscriptionId": "s",
-            "tenantId": "t",
-            "resourceGroup": "rg",
-            "properties": { "defaultHostName": "app.azurewebsites.net" }
-        }))
-        .expect("valid row");
-        assert_eq!(row.kind, None);
-        assert_eq!(row.tenant_id.as_deref(), Some("t"));
-        assert_eq!(row.location, None);
+    fn sql_managed_instance_reports_its_public_endpoint_host() {
+        let props = serde_json::json!({
+            "fullyQualifiedDomainName": "mi1.abc123.database.windows.net"
+        });
         assert_eq!(
-            str_prop(&row.properties, &["defaultHostName"]),
-            Some("app.azurewebsites.net")
-        );
-
-        // Missing required field and non-string optional field are both rejected.
-        assert!(PaasRow::from_value(serde_json::json!({ "id": "x" })).is_none());
-        assert!(
-            PaasRow::from_value(serde_json::json!({
-                "id": "x", "name": "n", "type": "t", "subscriptionId": "s",
-                "resourceGroup": "rg", "location": 5
-            }))
-            .is_none()
+            sql_mi_public_host(&props).as_deref(),
+            Some("mi1.public.abc123.database.windows.net")
         );
     }
 

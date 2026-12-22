@@ -31,14 +31,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::azure::resource_graph;
-use crate::enumerators::EnumerationContext;
 use crate::enumerators::dns::DnsIndex;
 use crate::enumerators::firewall::{NsgIndex, query_resources_by_ids};
 use crate::enumerators::paas::TrafficManagerIndex;
+use crate::enumerators::{EnumerationContext, array_at, join_ports, properties_of, str_at};
 use crate::error::Result;
 use crate::model::{
     EndpointKind, ExposureCategory, ExposureRecord, format_proto_port, format_resource_kind,
@@ -57,9 +57,7 @@ resources
     name,
     type,
     subscriptionId,
-    tenantId,
     resourceGroup,
-    location,
     skuName = tostring(sku.name),
     ipAddress = tostring(properties.ipAddress),
     dnsFqdn = tostring(properties.dnsSettings.fqdn),
@@ -68,19 +66,28 @@ resources
     natGatewayId = tostring(properties.natGateway.id)
 "#;
 
+/// Columns of a NIC row ([`NicInfo`]), shared by both NIC queries. Only the first IP
+/// configuration's subnet and ASGs are projected.
+macro_rules! nic_projection {
+    () => {
+        "id,
+    vmId = tostring(properties.virtualMachine.id),
+    nicNsgId = tostring(properties.networkSecurityGroup.id),
+    subnetId = tostring(properties.ipConfigurations[0].properties.subnet.id),
+    asgIds = properties.ipConfigurations[0].properties.applicationSecurityGroups"
+    };
+}
+
 /// ARG query returning NICs that reference a public IP, with the data needed for NSG evaluation.
-/// Only the first IP configuration's subnet and ASGs are projected.
-const NICS_KQL: &str = r#"
+const NICS_KQL: &str = concat!(
+    r#"
 resources
 | where type =~ 'microsoft.network/networkinterfaces'
 | where tostring(properties.ipConfigurations) has 'publicIPAddress'
 | project
-    id,
-    vmId = tostring(properties.virtualMachine.id),
-    nicNsgId = tostring(properties.networkSecurityGroup.id),
-    subnetId = tostring(properties.ipConfigurations[0].properties.subnet.id),
-    asgIds = properties.ipConfigurations[0].properties.applicationSecurityGroups
-"#;
+    "#,
+    nic_projection!()
+);
 
 /// ARG query returning Load Balancers that have at least one public frontend, together with the
 /// rule/pool arrays needed by [`index_load_balancer_frontends`].
@@ -95,8 +102,7 @@ resources
     backendAddressPools = properties.backendAddressPools,
     loadBalancingRules = properties.loadBalancingRules,
     inboundNatRules = properties.inboundNatRules,
-    inboundNatPools = properties.inboundNatPools,
-    outboundRules = properties.outboundRules
+    inboundNatPools = properties.inboundNatPools
 "#;
 
 /// Identifies third-party NVA firewall appliances (VMs and VMSS) via Azure Marketplace
@@ -117,7 +123,6 @@ resources
      or pub has 'sophos'
 | project
     id,
-    type,
     nicIds = properties.networkProfile.networkInterfaces
 "#;
 
@@ -143,12 +148,8 @@ pub struct PublicIpInfo {
     pub resource_type: String,
     /// Subscription GUID owning the resource.
     pub subscription_id: String,
-    /// Entra tenant GUID, when ARG returns it.
-    pub tenant_id: Option<String>,
     /// Resource group name.
     pub resource_group: String,
-    /// Azure region, when known.
-    pub location: Option<String>,
     /// SKU name (`Basic` / `Standard`); Standard IPs are closed unless an NSG allows traffic.
     #[serde(default)]
     pub sku_name: String,
@@ -181,68 +182,54 @@ impl PublicIpInfo {
 }
 
 /// A network interface that carries a public IP or sits behind a public Load Balancer, with the
-/// data needed to decide whether its NSGs allow internet traffic.
-#[derive(Debug, Clone)]
+/// data needed to decide whether its NSGs allow internet traffic (see `nic_projection!`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NicInfo {
     /// ARM ID of the NIC (original casing).
     pub id: String,
     /// ARM ID of the VM the NIC is attached to; empty when ARG reports no `virtualMachine`.
+    #[serde(default)]
     pub vm_id: String,
     /// ARM ID of the NIC-level NSG; empty when none.
+    #[serde(default)]
     pub nic_nsg_id: String,
     /// ARM ID of the subnet of the NIC's first IP configuration; empty when unknown.
+    #[serde(default)]
     pub subnet_id: String,
     /// Normalized Application Security Group (ASG) IDs assigned to this NIC.
+    #[serde(default, deserialize_with = "asg_id_set")]
     pub asg_ids: HashSet<String>,
 }
 
-/// Raw NIC row as projected by the NIC KQL queries; `asgIds` is kept as JSON because ARG returns
-/// an array of `{ "id": ... }` objects (or null).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawNicRow {
-    id: String,
-    #[serde(default)]
-    vm_id: String,
-    #[serde(default)]
-    nic_nsg_id: String,
-    #[serde(default)]
-    subnet_id: String,
-    #[serde(default)]
-    asg_ids: Option<Vec<Value>>,
+/// Reads ARG's `asgIds` column (an array of `{ "id": ... }` objects, or null) as normalized IDs.
+fn asg_id_set<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<HashSet<String>, D::Error> {
+    let entries = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(entries
+        .iter()
+        .filter_map(|asg| str_at(asg, "/id"))
+        .map(normalize_resource_id)
+        .collect())
 }
 
-impl From<RawNicRow> for NicInfo {
-    fn from(raw: RawNicRow) -> Self {
-        let asg_ids = raw
-            .asg_ids
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|v| {
-                v.get("id")
-                    .and_then(Value::as_str)
-                    .map(normalize_resource_id)
-            })
-            .collect();
-        Self {
-            id: raw.id,
-            vm_id: raw.vm_id,
-            nic_nsg_id: raw.nic_nsg_id,
-            subnet_id: raw.subnet_id,
-            asg_ids,
-        }
-    }
+/// Adds NIC rows to `nics`, keyed by normalized ID; rows that do not deserialize are dropped.
+fn index_nics(rows: Vec<Value>, nics: &mut HashMap<String, NicInfo>) {
+    nics.reserve(rows.len());
+    nics.extend(
+        rows.into_iter()
+            .filter_map(|row| serde_json::from_value::<NicInfo>(row).ok())
+            .map(|nic| (normalize_resource_id(&nic.id), nic)),
+    );
 }
 
 /// What a public Load Balancer frontend IP configuration is used for, aggregated over every
-/// rule that references it (see [`index_load_balancer_frontends`]).
+/// inbound rule that references it (see [`index_load_balancer_frontends`]).
 #[derive(Debug, Default)]
 pub struct LbFrontendUsage {
     /// At least one load-balancing rule, inbound NAT rule or inbound NAT pool uses this frontend.
     pub has_inbound_rule: bool,
-    /// At least one outbound rule uses this frontend. Informational: outbound rules never make a
-    /// frontend internet-reachable, so [`enumerate_direct_public_ips`] does not consult it.
-    pub has_outbound_rule: bool,
     /// `true` when at least one backend target (NIC, VMSS, or IP) exists for this frontend's inbound rules.
     pub has_backend_target: bool,
     /// `true` when this Load Balancer forwards to a third-party NVA firewall or a Microsoft-managed
@@ -301,7 +288,6 @@ pub async fn fetch_public_ip_data(ctx: &EnumerationContext) -> Result<PublicIpDa
 
     let mut data = PublicIpData {
         by_id: HashMap::with_capacity(pip_rows.len()),
-        nics: HashMap::with_capacity(nic_rows.len()),
         ..PublicIpData::default()
     };
     for val in pip_rows {
@@ -312,24 +298,18 @@ pub async fn fetch_public_ip_data(ctx: &EnumerationContext) -> Result<PublicIpDa
         }
     }
 
-    for val in nic_rows {
-        if let Ok(raw) = serde_json::from_value::<RawNicRow>(val) {
-            let nic = NicInfo::from(raw);
-            data.nics.insert(normalize_resource_id(&nic.id), nic);
-        }
-    }
+    index_nics(nic_rows, &mut data.nics);
 
     for val in nva_rows {
-        if let Some(id) = val.get("id").and_then(Value::as_str) {
+        if let Some(id) = str_at(&val, "/id") {
             data.nva_compute_ids.insert(normalize_resource_id(id));
         }
-        if let Some(nics) = val.get("nicIds").and_then(Value::as_array) {
-            for nic in nics {
-                if let Some(nic_id) = nic.get("id").and_then(Value::as_str) {
-                    data.nva_nic_ids.insert(normalize_resource_id(nic_id));
-                }
-            }
-        }
+        data.nva_nic_ids.extend(
+            array_at(&val, "/nicIds")
+                .iter()
+                .filter_map(|nic| str_at(nic, "/id"))
+                .map(normalize_resource_id),
+        );
     }
 
     for val in lb_rows {
@@ -371,19 +351,12 @@ pub async fn fetch_lb_backend_nics(
     let rows = query_resources_by_ids(
         ctx,
         "lb_backend_nics",
-        "microsoft.network/networkinterfaces",
-        "id, vmId = tostring(properties.virtualMachine.id), nicNsgId = tostring(properties.networkSecurityGroup.id), subnetId = tostring(properties.ipConfigurations[0].properties.subnet.id), asgIds = properties.ipConfigurations[0].properties.applicationSecurityGroups",
+        NIC_TYPE,
+        nic_projection!(),
         &missing_nic_ids,
     )
     .await?;
-
-    pip_data.nics.reserve(rows.len());
-    for val in rows {
-        if let Ok(raw) = serde_json::from_value::<RawNicRow>(val) {
-            let nic = NicInfo::from(raw);
-            pip_data.nics.insert(normalize_resource_id(&nic.id), nic);
-        }
-    }
+    index_nics(rows, &mut pip_data.nics);
 
     Ok(())
 }
@@ -409,12 +382,6 @@ pub fn collect_needed_nsg_ids(
     }
 }
 
-/// Returns the `properties` object of an ARM sub-resource, or the value itself when ARG already
-/// flattened it (both shapes occur in Resource Graph output).
-fn properties_of(v: &Value) -> &Value {
-    v.get("properties").unwrap_or(v)
-}
-
 /// Looks up the aggregated usage entry of the frontend referenced by
 /// `props.frontendIPConfiguration.id`. `None` when the rule references no frontend or one that
 /// is not a public frontend of an indexed Load Balancer.
@@ -422,182 +389,158 @@ fn frontend_usage_mut<'m>(
     props: &Value,
     map: &'m mut HashMap<String, LbFrontendUsage>,
 ) -> Option<&'m mut LbFrontendUsage> {
-    let fe_id = props
-        .pointer("/frontendIPConfiguration/id")
-        .and_then(Value::as_str)?;
+    let fe_id = str_at(props, "/frontendIPConfiguration/id")?;
     map.get_mut(&normalize_resource_id(fe_id))
+}
+
+/// `PROTO:PORT` exposed by a load-balancing or inbound NAT rule. Port `0` ("HA ports") and a
+/// missing port both mean every port.
+fn rule_port(props: &Value, default_protocol: &str) -> String {
+    let port = props
+        .get("frontendPort")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "*".to_owned(), |p| p.to_string());
+    format_proto_port(
+        str_at(props, "/protocol").unwrap_or(default_protocol),
+        &port,
+    )
+}
+
+/// `START-END` frontend port range of an inbound NAT pool, or of a NAT rule that targets a whole
+/// backend pool; `None` when the entry has no range.
+fn frontend_port_range(props: &Value) -> Option<String> {
+    let start = props
+        .get("frontendPortRangeStart")
+        .and_then(Value::as_u64)?;
+    let end = props.get("frontendPortRangeEnd").and_then(Value::as_u64)?;
+    Some(format!("{start}-{end}"))
 }
 
 /// Digests one Load Balancer ARG row into per-frontend usage entries, added to `map` keyed by
 /// the normalized frontend IP configuration ID.
 ///
 /// Only frontends that carry a public IP get an entry. Then, in order:
-/// - every backend pool is resolved once into its customer-visible NIC IDs and a member count, and
-///   checked against the NVA firewall sets (a Load Balancer in front of an NVA, or Azure Batch's
-///   managed `*-azurebatch-cloudserviceloadbalancer`, flags all its public frontends as
+/// - every backend pool is resolved once into its customer-visible NIC IDs and checked against
+///   the NVA firewall sets (a Load Balancer in front of an NVA, or Azure Batch's managed
+///   `*-azurebatch-cloudserviceloadbalancer`, flags all its public frontends as
 ///   `backed_by_nva_firewall`);
 /// - load-balancing rules and inbound NAT rules mark the frontend as having an inbound rule,
 ///   record the `PROTO:PORT` they expose, and attach backend targets;
-/// - inbound NAT pools mark inbound exposure (with a backend target if any pool has members);
-/// - outbound rules only set `has_outbound_rule`, which never counts as inbound exposure.
+/// - inbound NAT pools mark inbound exposure (with a backend target if any pool has members).
+///
+/// Outbound rules never make a frontend internet-reachable, so they are not read.
 fn index_load_balancer_frontends(
     val: &Value,
     nva_compute_ids: &HashSet<String>,
     nva_nic_ids: &HashSet<String>,
     map: &mut HashMap<String, LbFrontendUsage>,
 ) {
-    let lb_name = val
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .as_bytes();
-    let is_batch_managed_lb = lb_name.len() >= BATCH_LB_NAME_SUFFIX.len()
-        && lb_name[lb_name.len() - BATCH_LB_NAME_SUFFIX.len()..]
-            .eq_ignore_ascii_case(BATCH_LB_NAME_SUFFIX.as_bytes());
+    let is_batch_managed_lb = str_at(val, "/name")
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(BATCH_LB_NAME_SUFFIX));
     let mut lb_backed_by_nva = is_batch_managed_lb;
 
     // Backend pool ID -> customer-visible NIC IDs, for pools that have at least one member.
     let mut pool_members: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut any_pool_has_members = false;
-    if let Some(pools) = val.get("backendAddressPools").and_then(Value::as_array) {
-        for pool in pools {
-            let props = properties_of(pool);
-            let ip_cfgs = props
-                .get("backendIPConfigurations")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let addrs = props
-                .get("loadBalancerBackendAddresses")
-                .and_then(Value::as_array)
-                .map_or(&[][..], Vec::as_slice);
-            let member_count = ip_cfgs.len() + addrs.len();
+    for pool in array_at(val, "/backendAddressPools") {
+        let props = properties_of(pool);
+        let ip_cfgs = array_at(props, "/backendIPConfigurations");
+        let addresses = array_at(props, "/loadBalancerBackendAddresses");
 
-            // Backends are referenced by IP configuration IDs (`.../networkInterfaces/{nic}/
-            // ipConfigurations/{cfg}` or a VMSS instance path); reduce each to its top-level resource.
-            let cfg_ids = ip_cfgs
+        // Backends are referenced by IP configuration IDs (`.../networkInterfaces/{nic}/
+        // ipConfigurations/{cfg}` or a VMSS instance path); reduce each to its top-level resource.
+        let cfg_ids =
+            ip_cfgs
                 .iter()
-                .filter_map(|cfg| cfg.get("id").and_then(Value::as_str))
-                .chain(addrs.iter().filter_map(|addr| {
-                    addr.pointer("/properties/networkInterfaceIPConfiguration/id")
-                        .and_then(Value::as_str)
+                .filter_map(|cfg| str_at(cfg, "/id"))
+                .chain(addresses.iter().filter_map(|address| {
+                    str_at(address, "/properties/networkInterfaceIPConfiguration/id")
                 }));
-            let mut nics = HashSet::new();
-            for cfg_id in cfg_ids {
-                let Some(top) = parse_top_level_arm_resource_ref(cfg_id) else {
-                    continue;
-                };
-                if top.resource_type.eq_ignore_ascii_case(NIC_TYPE) {
-                    let norm_nic = normalize_resource_id(top.id);
-                    lb_backed_by_nva |= nva_nic_ids.contains(&norm_nic);
-                    nics.insert(norm_nic);
-                } else if top.resource_type.eq_ignore_ascii_case(VMSS_TYPE) {
-                    lb_backed_by_nva |= nva_compute_ids.contains(&normalize_resource_id(top.id));
-                }
+        let mut nics = HashSet::new();
+        for top in cfg_ids.filter_map(parse_top_level_arm_resource_ref) {
+            if top.is_type(NIC_TYPE) {
+                let norm_nic = normalize_resource_id(top.id);
+                lb_backed_by_nva |= nva_nic_ids.contains(&norm_nic);
+                nics.insert(norm_nic);
+            } else if top.is_type(VMSS_TYPE) {
+                lb_backed_by_nva |= nva_compute_ids.contains(&normalize_resource_id(top.id));
             }
+        }
 
-            // A pool without an `id` cannot be referenced by any rule, so it never counts.
-            let Some(pool_id) = pool.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if member_count > 0 {
-                any_pool_has_members = true;
-                pool_members.insert(normalize_resource_id(pool_id), nics);
-            }
+        // A pool without an `id` cannot be referenced by any rule, so it never counts.
+        if let Some(pool_id) = str_at(pool, "/id")
+            && !(ip_cfgs.is_empty() && addresses.is_empty())
+        {
+            pool_members.insert(normalize_resource_id(pool_id), nics);
         }
     }
 
     // Only frontends that actually hold a public IP are of interest.
-    if let Some(frontends) = val
-        .get("frontendIPConfigurations")
-        .and_then(Value::as_array)
+    for fe in array_at(val, "/frontendIPConfigurations") {
+        if str_at(fe, "/properties/publicIPAddress/id").is_some_and(|s| !s.is_empty())
+            && let Some(fe_id) = str_at(fe, "/id")
+        {
+            map.entry(normalize_resource_id(fe_id))
+                .or_default()
+                .backed_by_nva_firewall |= lb_backed_by_nva;
+        }
+    }
+
+    for props in array_at(val, "/loadBalancingRules")
+        .iter()
+        .map(properties_of)
     {
-        for fe in frontends {
-            let has_pip = fe
-                .pointer("/properties/publicIPAddress/id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
-            if has_pip && let Some(fe_id) = fe.get("id").and_then(Value::as_str) {
-                let entry = map.entry(normalize_resource_id(fe_id)).or_default();
-                if lb_backed_by_nva {
-                    entry.backed_by_nva_firewall = true;
-                }
+        let Some(usage) = frontend_usage_mut(props, map) else {
+            continue;
+        };
+        usage.has_inbound_rule = true;
+        usage.inbound_ports.insert(rule_port(props, "All"));
+
+        // A rule references one pool (`backendAddressPool`) or several (`backendAddressPools`);
+        // the frontend has a backend target when any referenced pool has members.
+        let multi_pools = array_at(props, "/backendAddressPools")
+            .iter()
+            .filter_map(|pool| str_at(pool, "/id"));
+        for pool_id in str_at(props, "/backendAddressPool/id")
+            .into_iter()
+            .chain(multi_pools)
+        {
+            if let Some(nics) = pool_members.get(&normalize_resource_id(pool_id)) {
+                usage.has_backend_target = true;
+                usage.backend_nic_ids.extend(nics.iter().cloned());
             }
         }
     }
 
-    if let Some(rules) = val.get("loadBalancingRules").and_then(Value::as_array) {
-        for rule in rules {
-            let props = properties_of(rule);
-            if let Some(usage) = frontend_usage_mut(props, map) {
-                usage.has_inbound_rule = true;
-                let proto = props
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("All");
-                // Port 0 means "HA ports": every port.
-                let port = props
-                    .get("frontendPort")
-                    .and_then(Value::as_u64)
-                    .map(|p| {
-                        if p == 0 {
-                            "*".to_owned()
-                        } else {
-                            p.to_string()
-                        }
-                    })
-                    .unwrap_or_else(|| "*".to_owned());
-                usage.inbound_ports.insert(format_proto_port(proto, &port));
-
-                // A rule references one pool (`backendAddressPool`) or several (`backendAddressPools`);
-                // the frontend has a backend target when any referenced pool has members.
-                let single_pool = props
-                    .pointer("/backendAddressPool/id")
-                    .and_then(Value::as_str);
-                let multi_pools = props
-                    .get("backendAddressPools")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| p.get("id").and_then(Value::as_str));
-                for pid in single_pool.into_iter().chain(multi_pools) {
-                    if let Some(nics) = pool_members.get(&normalize_resource_id(pid)) {
-                        usage.has_backend_target = true;
-                        usage.backend_nic_ids.extend(nics.iter().cloned());
-                    }
+    // Inbound NAT rules forward either one frontend port to a single backend IP configuration, or
+    // a frontend port range to every member of a backend pool.
+    for props in array_at(val, "/inboundNatRules").iter().map(properties_of) {
+        let Some(usage) = frontend_usage_mut(props, map) else {
+            continue;
+        };
+        usage.has_inbound_rule = true;
+        usage
+            .inbound_ports
+            .insert(match frontend_port_range(props) {
+                Some(range) => {
+                    format_proto_port(str_at(props, "/protocol").unwrap_or("TCP"), &range)
                 }
-            }
+                None => rule_port(props, "TCP"),
+            });
+
+        if let Some(nics) = str_at(props, "/backendAddressPool/id")
+            .and_then(|id| pool_members.get(&normalize_resource_id(id)))
+        {
+            usage.has_backend_target = true;
+            usage.backend_nic_ids.extend(nics.iter().cloned());
         }
-    }
-
-    // Inbound NAT rules forward one frontend port to a single backend IP configuration.
-    if let Some(rules) = val.get("inboundNatRules").and_then(Value::as_array) {
-        for rule in rules {
-            let props = properties_of(rule);
-            if let Some(usage) = frontend_usage_mut(props, map) {
-                usage.has_inbound_rule = true;
-                let proto = props
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("TCP");
-                let port = props
-                    .get("frontendPort")
-                    .and_then(Value::as_u64)
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| "*".to_owned());
-                usage.inbound_ports.insert(format_proto_port(proto, &port));
-
-                if let Some(backend_cfg_id) = props
-                    .pointer("/backendIPConfiguration/id")
-                    .and_then(Value::as_str)
-                    && !backend_cfg_id.is_empty()
-                {
-                    usage.has_backend_target = true;
-                    if let Some(top) = parse_top_level_arm_resource_ref(backend_cfg_id)
-                        && top.resource_type.eq_ignore_ascii_case(NIC_TYPE)
-                    {
-                        usage.backend_nic_ids.insert(normalize_resource_id(top.id));
-                    }
-                }
+        if let Some(backend_cfg_id) =
+            str_at(props, "/backendIPConfiguration/id").filter(|id| !id.is_empty())
+        {
+            usage.has_backend_target = true;
+            if let Some(top) = parse_top_level_arm_resource_ref(backend_cfg_id)
+                && top.is_type(NIC_TYPE)
+            {
+                usage.backend_nic_ids.insert(normalize_resource_id(top.id));
             }
         }
     }
@@ -605,46 +548,37 @@ fn index_load_balancer_frontends(
     // Inbound NAT pools (used by VM scale sets) expose a port range per instance. They carry no
     // explicit backend, so a backend target is assumed when any pool of this LB has members (or
     // for the Batch-managed LB, whose pools are not visible to ARG).
-    if let Some(pools) = val.get("inboundNatPools").and_then(Value::as_array) {
-        for pool in pools {
-            let props = properties_of(pool);
-            if let Some(usage) = frontend_usage_mut(props, map) {
-                usage.has_inbound_rule = true;
-                if any_pool_has_members || is_batch_managed_lb {
-                    usage.has_backend_target = true;
-                }
-                let proto = props
-                    .get("protocol")
-                    .and_then(Value::as_str)
-                    .unwrap_or("TCP");
-                let start = props.get("frontendPortRangeStart").and_then(Value::as_u64);
-                let end = props.get("frontendPortRangeEnd").and_then(Value::as_u64);
-                let range = match (start, end) {
-                    (Some(s), Some(e)) => format!("{s}-{e}"),
-                    _ => "*".to_owned(),
-                };
-                usage.inbound_ports.insert(format_proto_port(proto, &range));
-            }
-        }
+    for props in array_at(val, "/inboundNatPools").iter().map(properties_of) {
+        let Some(usage) = frontend_usage_mut(props, map) else {
+            continue;
+        };
+        usage.has_inbound_rule = true;
+        usage.has_backend_target |= !pool_members.is_empty() || is_batch_managed_lb;
+        let range = frontend_port_range(props).unwrap_or_else(|| "*".to_owned());
+        let protocol = str_at(props, "/protocol").unwrap_or("TCP");
+        usage
+            .inbound_ports
+            .insert(format_proto_port(protocol, &range));
     }
+}
 
-    if let Some(rules) = val.get("outboundRules").and_then(Value::as_array) {
-        for rule in rules {
-            let props = properties_of(rule);
-            if let Some(fe_refs) = props
-                .get("frontendIPConfigurations")
-                .and_then(Value::as_array)
-            {
-                for fe in fe_refs {
-                    if let Some(fe_id) = fe.get("id").and_then(Value::as_str)
-                        && let Some(usage) = map.get_mut(&normalize_resource_id(fe_id))
-                    {
-                        usage.has_outbound_rule = true;
-                    }
-                }
-            }
-        }
-    }
+/// Whether traffic to a Public IP ends on a third-party NVA firewall: it is a firewall-backed Load
+/// Balancer frontend (`usage`), sits on a firewall NIC, or is owned by a firewall VM / scale set.
+fn is_behind_nva(
+    pip_data: &PublicIpData,
+    usage: Option<&LbFrontendUsage>,
+    attachment: Option<&Attachment<'_>>,
+) -> bool {
+    usage.is_some_and(|u| u.backed_by_nva_firewall)
+        || attachment.is_some_and(|a| {
+            (a.parent.is_type(NIC_TYPE)
+                && pip_data
+                    .nva_nic_ids
+                    .contains(&normalize_resource_id(a.parent.id)))
+                || pip_data
+                    .nva_compute_ids
+                    .contains(&normalize_resource_id(a.target.id))
+        })
 }
 
 /// Collects all Public IP addresses (lowercased) attached to third-party NVA firewalls
@@ -653,40 +587,20 @@ fn index_load_balancer_frontends(
 /// Used post-probe to also identify custom domains (e.g. App Service / Function App custom
 /// hostnames) whose public DNS `A` record routes through a blocking firewall IP.
 pub fn collect_nva_firewall_public_ips(pip_data: &PublicIpData) -> HashSet<String> {
-    let mut ips = HashSet::new();
-    for pip in pip_data.by_id.values() {
+    pip_data
+        .by_id
+        .values()
         // Unattached IPs cannot front a firewall.
-        if pip.ip_config_id.is_empty() {
-            continue;
-        }
-        let ip_norm = pip.ip_address.trim().to_ascii_lowercase();
-        if ip_norm.is_empty() {
-            continue;
-        }
-        // Case 1: the IP is a Load Balancer frontend whose backends are an NVA.
-        if let Some(usage) = pip_data
-            .lb_frontends
-            .get(&normalize_resource_id(&pip.ip_config_id))
-            && usage.backed_by_nva_firewall
-        {
-            ips.insert(ip_norm);
-            continue;
-        }
-        // Case 2: the IP sits directly on an NVA NIC, or on a (VMSS) resource flagged as NVA.
-        let att = resolve_attachment(&pip.ip_config_id, &pip_data.nics);
-        let nic_is_nva = att
-            .nic_id
-            .is_some_and(|id| pip_data.nva_nic_ids.contains(&normalize_resource_id(id)));
-        let target_is_nva = att.target.as_ref().is_some_and(|t| {
-            pip_data
-                .nva_compute_ids
-                .contains(&normalize_resource_id(t.resource_id))
-        });
-        if nic_is_nva || target_is_nva {
-            ips.insert(ip_norm);
-        }
-    }
-    ips
+        .filter(|pip| !pip.ip_config_id.is_empty())
+        .filter(|pip| {
+            let usage = pip_data
+                .lb_frontends
+                .get(&normalize_resource_id(&pip.ip_config_id));
+            let attachment = resolve_attachment(&pip.ip_config_id, &pip_data.nics);
+            is_behind_nva(pip_data, usage, attachment.as_ref())
+        })
+        .map(|pip| pip.ip_address.trim().to_ascii_lowercase())
+        .collect()
 }
 
 /// Emits exposure records for all remaining attached Public IPs (not already handled by
@@ -729,26 +643,23 @@ pub fn enumerate_direct_public_ips(
             continue;
         }
 
-        // NAT Gateway public IPs are strictly outbound-only (no inbound internet exposure).
-        if pip.ip_config_id.is_empty() && !pip.nat_gateway_id.is_empty() {
-            skipped_nat_only += 1;
-            continue;
-        }
-
-        // Unattached public IPs do not expose any running resource.
+        // Unattached public IPs expose no running resource; NAT Gateway ones are egress-only.
         if pip.ip_config_id.is_empty() {
-            skipped_unattached += 1;
+            if pip.nat_gateway_id.is_empty() {
+                skipped_unattached += 1;
+            } else {
+                skipped_nat_only += 1;
+            }
             continue;
         }
 
         // If attached to a Load Balancer frontend with zero inbound rules (e.g. outbound-only egress IP),
         // zero backend members (empty backend pool), or where every backend NIC is blocked by NSG, skip it.
-        let mut lb_ports: Option<String> = None;
-        let mut backed_by_nva_firewall = false;
-        if let Some(usage) = pip_data
+        let mut lb_ports = None;
+        let usage = pip_data
             .lb_frontends
-            .get(&normalize_resource_id(&pip.ip_config_id))
-        {
+            .get(&normalize_resource_id(&pip.ip_config_id));
+        if let Some(usage) = usage {
             if !usage.has_inbound_rule || !usage.has_backend_target {
                 skipped_lb_no_inbound += 1;
                 continue;
@@ -762,64 +673,39 @@ pub fn enumerate_direct_public_ips(
                 skipped_nsg_blocked += 1;
                 continue;
             }
-            backed_by_nva_firewall = usage.backed_by_nva_firewall;
             // The frontend's own LB/NAT rule ports take precedence over NSG-derived ports below.
-            if !usage.inbound_ports.is_empty() {
-                lb_ports = Some(
-                    usage
-                        .inbound_ports
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
-            }
+            lb_ports = join_ports(&usage.inbound_ports);
         }
 
         let attachment = resolve_attachment(&pip.ip_config_id, &pip_data.nics);
 
-        // If attached to a NIC, check both NIC-level and Subnet-level NSGs (and Standard PIP secure-by-default),
-        // and flag whether the NIC/VM belongs to a third-party NVA firewall appliance.
-        let mut nsg_ports: Option<String> = None;
-        if let Some(nic_id) = attachment.nic_id {
-            if let Some(nic) = attachment.nic {
-                let nsgs = nic_nsgs(nic, nsg_index);
-                if nsg_cache.is_nic_blocked(nic, &nsgs, &pip.sku_name) {
-                    skipped_nsg_blocked += 1;
-                    continue;
-                }
-                nsg_ports = nsg_cache.nic_internet_ports(&nsgs);
+        // If attached to a NIC, check NIC and subnet NSGs (and Standard PIP secure-by-default).
+        let mut nsg_ports = None;
+        if let Some(nic) = attachment.as_ref().and_then(|a| a.nic) {
+            let nsgs = nic_nsgs(nic, nsg_index);
+            if nsg_cache.is_nic_blocked(nic, nsgs, &pip.sku_name) {
+                skipped_nsg_blocked += 1;
+                continue;
             }
-            if pip_data
-                .nva_nic_ids
-                .contains(&normalize_resource_id(nic_id))
-            {
-                backed_by_nva_firewall = true;
-            }
-        }
-        if let Some(target) = &attachment.target
-            && pip_data
-                .nva_compute_ids
-                .contains(&normalize_resource_id(target.resource_id))
-        {
-            backed_by_nva_firewall = true;
+            nsg_ports = nsg_cache.nic_internet_ports(nsgs);
         }
 
-        let fqdns = resolve_fqdns_for_pip(pip, attachment.parent_resource_id, dns, tm_index);
+        let backed_by_nva_firewall = is_behind_nva(pip_data, usage, attachment.as_ref());
+        let parent_id = attachment.as_ref().map(|a| a.parent.id);
+        let fqdns = resolve_fqdns_for_pip(pip, parent_id, dns, tm_index);
 
-        let sub_name = ctx.subscription_name(&pip.subscription_id);
         // Attribute the record to the owning resource (VM / LB / gateway / ...). When the IP
         // configuration ID cannot be parsed, report the Public IP resource itself.
-        let (target_type, target_name, target_id, details) = match attachment.target {
-            Some(target) => {
+        let (target_type, target_name, target_id, details) = match attachment {
+            Some(Attachment { target, .. }) => {
                 let mut detail = format!("pip={}", pip.name);
                 if backed_by_nva_firewall {
                     detail.push_str(", behind_nva_firewall");
                 }
                 (
                     target.resource_type.to_owned(),
-                    target.resource_name.to_owned(),
-                    target.resource_id.to_owned(),
+                    target.name.to_owned(),
+                    target.id.to_owned(),
                     Some(detail),
                 )
             }
@@ -830,59 +716,44 @@ pub fn enumerate_direct_public_ips(
                 None,
             ),
         };
-        let port = lb_ports
-            .or(nsg_ports)
-            .or_else(|| default_port_for_network_resource(&target_type));
-        let resource_kind = format_resource_kind(&target_type, None);
+        // Everything but the endpoint itself is shared by all rows of this Public IP.
+        let shared = ExposureRecord {
+            endpoint: String::new(),
+            endpoint_kind: EndpointKind::Fqdn,
+            fqdn: None,
+            fqdn_source: None,
+            public_ip: Some(pip.ip_address.clone()),
+            port: lb_ports
+                .or(nsg_ports)
+                .or_else(|| default_port_for_network_resource(&target_type)),
+            category: ExposureCategory::DirectPublicIp,
+            subscription_id: pip.subscription_id.clone(),
+            subscription_name: ctx.subscription_name(&pip.subscription_id),
+            resource_group: pip.resource_group.clone(),
+            resource_kind: format_resource_kind(&target_type, None),
+            resource_type: target_type,
+            resource_name: target_name,
+            resource_id: target_id,
+            details,
+            tls: None,
+            backed_by_nva_firewall,
+        };
 
-        if !fqdns.is_empty() {
-            resolved_fqdn_pips += 1;
-            for (fqdn, source) in fqdns {
-                records.push(ExposureRecord {
-                    endpoint: fqdn.clone(),
-                    endpoint_kind: EndpointKind::Fqdn,
-                    fqdn: Some(fqdn),
-                    fqdn_source: Some(source.to_owned()),
-                    public_ip: Some(pip.ip_address.clone()),
-                    port: port.clone(),
-                    category: ExposureCategory::DirectPublicIp,
-                    tenant_id: pip.tenant_id.clone(),
-                    subscription_id: pip.subscription_id.clone(),
-                    subscription_name: sub_name.clone(),
-                    resource_group: pip.resource_group.clone(),
-                    resource_type: target_type.clone(),
-                    resource_kind: resource_kind.clone(),
-                    resource_name: target_name.clone(),
-                    resource_id: target_id.clone(),
-                    location: pip.location.clone(),
-                    details: details.clone(),
-                    tls: None,
-                    backed_by_nva_firewall,
-                });
-            }
-        } else {
+        if fqdns.is_empty() {
             fallback_ip_pips += 1;
             records.push(ExposureRecord {
                 endpoint: pip.ip_address.clone(),
                 endpoint_kind: EndpointKind::PublicIpFallback,
-                fqdn: None,
-                fqdn_source: None,
-                public_ip: Some(pip.ip_address.clone()),
-                port,
-                category: ExposureCategory::DirectPublicIp,
-                tenant_id: pip.tenant_id.clone(),
-                subscription_id: pip.subscription_id.clone(),
-                subscription_name: sub_name,
-                resource_group: pip.resource_group.clone(),
-                resource_type: target_type,
-                resource_kind,
-                resource_name: target_name,
-                resource_id: target_id,
-                location: pip.location.clone(),
-                details,
-                tls: None,
-                backed_by_nva_firewall,
+                ..shared
             });
+        } else {
+            resolved_fqdn_pips += 1;
+            records.extend(fqdns.into_iter().map(|(fqdn, source)| ExposureRecord {
+                endpoint: fqdn.clone(),
+                fqdn: Some(fqdn),
+                fqdn_source: Some(source.to_owned()),
+                ..shared.clone()
+            }));
         }
     }
 
@@ -904,10 +775,10 @@ pub fn enumerate_direct_public_ips(
 /// NSG ID exactly as it was looked up; differently-cased spellings of the same NSG just occupy
 /// separate, equally correct entries.
 struct NsgVerdictCache<'a> {
+    /// The rules being evaluated.
     nsg_index: &'a NsgIndex,
+    /// NSG ID -> verdict computed so far.
     verdicts: HashMap<String, NsgVerdict>,
-    /// Stand-in ASG membership for NICs that belong to no ASG.
-    no_asgs: HashSet<String>,
 }
 
 /// Cached evaluation of one NSG for a NIC that belongs to no Application Security Group.
@@ -918,29 +789,22 @@ struct NsgVerdict {
     ports: Vec<String>,
 }
 
-/// The NSGs that apply to a NIC: the one attached to the NIC itself and the one attached to its
-/// subnet. Both are IDs as stored on the NIC / in the NSG index; `None` when no NSG is attached.
-struct NicNsgs<'a> {
-    nic_nsg: Option<&'a str>,
-    subnet_nsg: Option<&'a str>,
-}
-
-/// Resolves the NIC-level and subnet-level NSG of `nic`.
-fn nic_nsgs<'a>(nic: &'a NicInfo, nsg_index: &'a NsgIndex) -> NicNsgs<'a> {
-    NicNsgs {
-        nic_nsg: (!nic.nic_nsg_id.is_empty()).then_some(nic.nic_nsg_id.as_str()),
-        subnet_nsg: (!nic.subnet_id.is_empty())
+/// The NSGs that apply to a NIC, as `[NIC-level, subnet-level]`; `None` where none is attached.
+fn nic_nsgs<'a>(nic: &'a NicInfo, nsg_index: &'a NsgIndex) -> [Option<&'a str>; 2] {
+    [
+        (!nic.nic_nsg_id.is_empty()).then_some(nic.nic_nsg_id.as_str()),
+        (!nic.subnet_id.is_empty())
             .then(|| nsg_index.nsg_id_for_subnet(&nic.subnet_id))
             .flatten(),
-    }
+    ]
 }
 
 impl<'a> NsgVerdictCache<'a> {
+    /// An empty cache over `nsg_index`.
     fn new(nsg_index: &'a NsgIndex) -> Self {
         Self {
             nsg_index,
             verdicts: HashMap::new(),
-            no_asgs: HashSet::new(),
         }
     }
 
@@ -951,7 +815,7 @@ impl<'a> NsgVerdictCache<'a> {
                 allows_internet: self.nsg_index.nsg_allows_internet(
                     nsg_id,
                     false,
-                    Some(&self.no_asgs),
+                    Some(&HashSet::new()),
                 ),
                 ports: self.nsg_index.internet_allowed_ports(nsg_id),
             };
@@ -978,38 +842,23 @@ impl<'a> NsgVerdictCache<'a> {
     ///   secure-by-default and drop all inbound traffic; other SKUs (Basic) are open.
     /// - Otherwise the traffic must pass *both* NSGs, so the NIC is blocked as soon as either NSG
     ///   denies arbitrary internet sources (see `nsg_rules_allow_internet_inbound`).
-    fn is_nic_blocked(&mut self, nic: &NicInfo, nsgs: &NicNsgs<'_>, pip_sku: &str) -> bool {
-        if nsgs.nic_nsg.is_none() && nsgs.subnet_nsg.is_none() {
+    fn is_nic_blocked(&mut self, nic: &NicInfo, nsgs: [Option<&str>; 2], pip_sku: &str) -> bool {
+        if nsgs == [None, None] {
             return pip_sku.eq_ignore_ascii_case("Standard");
         }
-        if let Some(nsg_id) = nsgs.nic_nsg
-            && !self.allows_internet(nsg_id, nic)
-        {
-            return true;
-        }
-        if let Some(nsg_id) = nsgs.subnet_nsg
-            && !self.allows_internet(nsg_id, nic)
-        {
-            return true;
-        }
-        false
+        nsgs.into_iter()
+            .flatten()
+            .any(|nsg_id| !self.allows_internet(nsg_id, nic))
     }
 
     /// Union of the internet-allowed `PROTO:PORT` entries of the NIC and subnet NSGs, sorted and
     /// comma-joined; `None` when neither NSG allows any specific port.
-    fn nic_internet_ports(&mut self, nsgs: &NicNsgs<'_>) -> Option<String> {
+    fn nic_internet_ports(&mut self, nsgs: [Option<&str>; 2]) -> Option<String> {
         let mut ports = BTreeSet::new();
-        if let Some(nsg_id) = nsgs.nic_nsg {
+        for nsg_id in nsgs.into_iter().flatten() {
             ports.extend(self.verdict(nsg_id).ports.iter().cloned());
         }
-        if let Some(nsg_id) = nsgs.subnet_nsg {
-            ports.extend(self.verdict(nsg_id).ports.iter().cloned());
-        }
-        if ports.is_empty() {
-            None
-        } else {
-            Some(ports.into_iter().collect::<Vec<_>>().join(", "))
-        }
+        join_ports(&ports)
     }
 }
 
@@ -1024,19 +873,17 @@ fn is_lb_frontend_blocked_by_backend_nsgs(
     nics: &HashMap<String, NicInfo>,
     nsg_cache: &mut NsgVerdictCache<'_>,
 ) -> bool {
-    let mut any_resolved = false;
-    for nic_id in &usage.backend_nic_ids {
-        let Some(nic) = nics.get(nic_id) else {
-            continue;
-        };
-        any_resolved = true;
-        let nsgs = nic_nsgs(nic, nsg_cache.nsg_index);
-        // One reachable backend is enough to keep the frontend.
-        if !nsg_cache.is_nic_blocked(nic, &nsgs, pip_sku) {
-            return false;
-        }
-    }
-    any_resolved
+    let mut known = usage
+        .backend_nic_ids
+        .iter()
+        .filter_map(|nic_id| nics.get(nic_id))
+        .peekable();
+    // One reachable backend is enough to keep the frontend.
+    known.peek().is_some()
+        && known.all(|nic| {
+            let nsgs = nic_nsgs(nic, nsg_cache.nsg_index);
+            nsg_cache.is_nic_blocked(nic, nsgs, pip_sku)
+        })
 }
 
 /// Port to report for resource types whose Public IP serves a fixed, well-known protocol and for
@@ -1073,28 +920,32 @@ fn resolve_fqdns_for_pip(
     };
 
     // 1. Azure Public DNS A/AAAA records (and CNAME aliases) pointing to this IP.
-    for (fqdn, src) in dns.fqdns_for_ip(&pip.ip_address) {
-        push(fqdn, src);
-    }
-
     // 2. Azure Public DNS Alias records targeting this Public IP (or its parent LB/resource).
-    for (fqdn, src) in dns.fqdns_for_resource_id(&pip.id) {
+    let dns_names = dns
+        .fqdns_for_ip(&pip.ip_address)
+        .into_iter()
+        .chain(dns.fqdns_for_resource_id(&pip.id))
+        .chain(
+            parent_resource_id
+                .into_iter()
+                .flat_map(|id| dns.fqdns_for_resource_id(id)),
+        );
+    for (fqdn, src) in dns_names {
         push(fqdn, src);
-    }
-    if let Some(parent_id) = parent_resource_id {
-        for (fqdn, src) in dns.fqdns_for_resource_id(parent_id) {
-            push(fqdn, src);
-        }
     }
 
     // 3. Azure Traffic Manager profiles targeting this Public IP ID, IP address, or PIP FQDN.
-    for tm_fqdn in tm_index.fqdns_for_resource_id(&pip.id) {
-        for alias in dns.cname_aliases_for(&tm_fqdn) {
-            push(alias, "azure_dns_cname");
-        }
-        push(tm_fqdn, "traffic_manager_endpoint");
-    }
-    for tm_fqdn in tm_index.fqdns_for_host(&pip.ip_address) {
+    let pip_fqdn = pip.normalized_dns_fqdn();
+    let tm_fqdns = tm_index
+        .fqdns_for_resource_id(&pip.id)
+        .into_iter()
+        .chain(tm_index.fqdns_for_host(&pip.ip_address))
+        .chain(
+            pip_fqdn
+                .iter()
+                .flat_map(|fqdn| tm_index.fqdns_for_host(fqdn)),
+        );
+    for tm_fqdn in tm_fqdns {
         for alias in dns.cname_aliases_for(&tm_fqdn) {
             push(alias, "azure_dns_cname");
         }
@@ -1102,13 +953,7 @@ fn resolve_fqdns_for_pip(
     }
 
     // 4. Public IP's own dnsSettings.fqdn (e.g. *.cloudapp.azure.com) and any CNAMEs to it.
-    if let Some(pip_fqdn) = pip.normalized_dns_fqdn() {
-        for tm_fqdn in tm_index.fqdns_for_host(&pip_fqdn) {
-            for alias in dns.cname_aliases_for(&tm_fqdn) {
-                push(alias, "azure_dns_cname");
-            }
-            push(tm_fqdn, "traffic_manager_endpoint");
-        }
+    if let Some(pip_fqdn) = pip_fqdn {
         for alias in dns.cname_aliases_for(&pip_fqdn) {
             push(alias, "azure_dns_cname");
         }
@@ -1123,86 +968,45 @@ fn resolve_fqdns_for_pip(
     results
 }
 
-/// The resource a Public IP is attributed to in the output (borrowed from the ARM IDs it was
-/// parsed from).
-struct AttachmentTarget<'a> {
-    /// ARM resource type in the casing used by the ID, e.g. `Microsoft.Compute/virtualMachines`.
-    resource_type: &'a str,
-    /// Resource name.
-    resource_name: &'a str,
-    /// Top-level ARM resource ID.
-    resource_id: &'a str,
-}
-
-/// Outcome of [`resolve_attachment`].
-struct AttachmentResolution<'a> {
+/// Who consumes a Public IP, as parsed from its `ipConfiguration.id` (borrowed from that ID and
+/// from the NIC map).
+struct Attachment<'a> {
     /// Top-level resource that owns the IP configuration (the NIC, Load Balancer, Firewall, ...).
     /// Azure DNS alias records may point at this rather than at the Public IP.
-    parent_resource_id: Option<&'a str>,
-    /// Top-level ID of the NIC when the IP configuration belongs to a NIC.
-    nic_id: Option<&'a str>,
-    /// The NIC's metadata when `nic_id` is set and the NIC is known to `PublicIpData::nics`.
+    parent: TopLevelArmResource<'a>,
+    /// Resource the Public IP is reported against: the VM of a VM NIC, otherwise `parent`.
+    target: TopLevelArmResource<'a>,
+    /// NIC metadata when `parent` is a NIC known to `PublicIpData::nics`.
     nic: Option<&'a NicInfo>,
-    /// Owner to report: the VM for a VM NIC, otherwise the parent resource itself.
-    target: Option<AttachmentTarget<'a>>,
 }
 
-/// Extracts the parent resource (e.g. VM via NIC, Load Balancer, Firewall, Bastion, VPN Gateway)
-/// from a Public IP's `properties.ipConfiguration.id`.
+/// Resolves the owner (e.g. VM via NIC, Load Balancer, Firewall, Bastion, VPN Gateway) of a
+/// Public IP's `properties.ipConfiguration.id`; `None` when it is not a parseable ARM resource ID.
 ///
-/// For a NIC-based IP configuration the target is the VM the NIC is attached to (from
-/// `NicInfo::vm_id`), falling back to the NIC itself when the VM is unknown. All other parents
-/// are reported as-is. When the ID is not a parseable ARM resource ID, nothing is resolved.
+/// A NIC is attributed to the VM it is attached to (from `NicInfo::vm_id`), falling back to the
+/// NIC itself when the VM is unknown. All other parents are reported as-is.
 fn resolve_attachment<'a>(
     ip_config_id: &'a str,
     nics: &'a HashMap<String, NicInfo>,
-) -> AttachmentResolution<'a> {
-    let Some(parent) = parse_top_level_arm_resource_ref(ip_config_id) else {
-        return AttachmentResolution {
-            parent_resource_id: None,
-            nic_id: None,
-            nic: None,
-            target: None,
-        };
-    };
-
-    // If attached to a NIC, track the NIC ID for NSG checking and attribute to the VM if attached.
-    if parent.resource_type.eq_ignore_ascii_case(NIC_TYPE) {
-        let nic = nics.get(&normalize_resource_id(parent.id));
-        let vm_target = nic
-            .filter(|nic| !nic.vm_id.is_empty())
-            .and_then(|nic| parse_top_level_arm_resource_ref(&nic.vm_id))
-            .map(|vm| AttachmentTarget {
-                resource_type: vm.resource_type,
-                resource_name: vm.name,
-                resource_id: vm.id,
-            });
-        return AttachmentResolution {
-            parent_resource_id: Some(parent.id),
-            nic_id: Some(parent.id),
-            nic,
-            target: Some(vm_target.unwrap_or(AttachmentTarget {
-                resource_type: parent.resource_type,
-                resource_name: parent.name,
-                resource_id: parent.id,
-            })),
-        };
-    }
-
-    AttachmentResolution {
-        parent_resource_id: Some(parent.id),
-        nic_id: None,
-        nic: None,
-        target: Some(AttachmentTarget {
-            resource_type: parent.resource_type,
-            resource_name: parent.name,
-            resource_id: parent.id,
-        }),
-    }
+) -> Option<Attachment<'a>> {
+    let parent = parse_top_level_arm_resource_ref(ip_config_id)?;
+    let nic = parent
+        .is_type(NIC_TYPE)
+        .then(|| nics.get(&normalize_resource_id(parent.id)))
+        .flatten();
+    let target = nic
+        .filter(|nic| !nic.vm_id.is_empty())
+        .and_then(|nic| parse_top_level_arm_resource_ref(&nic.vm_id))
+        .unwrap_or(parent);
+    Some(Attachment {
+        parent,
+        target,
+        nic,
+    })
 }
 
 /// Borrowed pieces of a top-level ARM resource ID; see [`parse_top_level_arm_resource_ref`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct TopLevelArmResource<'a> {
     /// ID truncated to the top-level resource (child segments removed).
     id: &'a str,
@@ -1210,6 +1014,13 @@ struct TopLevelArmResource<'a> {
     resource_type: &'a str,
     /// Resource name.
     name: &'a str,
+}
+
+impl TopLevelArmResource<'_> {
+    /// Case-insensitive resource type test.
+    fn is_type(&self, resource_type: &str) -> bool {
+        self.resource_type.eq_ignore_ascii_case(resource_type)
+    }
 }
 
 /// Parses `/subscriptions/{sub}/resourceGroups/{rg}/providers/{ns}/{type}/{name}[/...]`
@@ -1299,21 +1110,37 @@ mod tests {
             },
         );
 
-        let vm_att = resolve_attachment(
+        let vm_target = resolve_attachment(
             "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/networkInterfaces/nic1/ipConfigurations/ipconfig1",
             &nics,
-        );
-        let vm_target = vm_att.target.unwrap();
+        )
+        .unwrap()
+        .target;
         assert_eq!(vm_target.resource_type, "Microsoft.Compute/virtualMachines");
-        assert_eq!(vm_target.resource_name, "vm-web-01");
+        assert_eq!(vm_target.name, "vm-web-01");
 
-        let lb_att = resolve_attachment(
+        let lb_target = resolve_attachment(
             "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/loadBalancers/lb-prod/frontendIPConfigurations/fe1",
             &nics,
-        );
-        let lb_target = lb_att.target.unwrap();
+        )
+        .unwrap()
+        .target;
         assert_eq!(lb_target.resource_type, "Microsoft.Network/loadBalancers");
-        assert_eq!(lb_target.resource_name, "lb-prod");
+        assert_eq!(lb_target.name, "lb-prod");
+    }
+
+    #[test]
+    fn reads_nic_rows_with_null_or_object_asg_ids() {
+        let mut nics = HashMap::new();
+        index_nics(
+            vec![
+                serde_json::json!({ "id": "/nic/A", "asgIds": null }),
+                serde_json::json!({ "id": "/nic/B", "asgIds": [{ "id": "/ASG/fe" }] }),
+            ],
+            &mut nics,
+        );
+        assert!(nics["/nic/a"].asg_ids.is_empty());
+        assert!(nics["/nic/b"].asg_ids.contains("/asg/fe"));
     }
 
     #[test]
@@ -1323,9 +1150,7 @@ mod tests {
             name: "pip1".to_owned(),
             resource_type: "Microsoft.Network/publicIPAddresses".to_owned(),
             subscription_id: "s".to_owned(),
-            tenant_id: None,
             resource_group: "rg".to_owned(),
-            location: Some("westeurope".to_owned()),
             sku_name: "Standard".to_owned(),
             ip_address: "198.51.100.3".to_owned(),
             dns_fqdn: "myvm.westeurope.cloudapp.azure.com".to_owned(),
@@ -1349,6 +1174,35 @@ mod tests {
         let mut pip_no_fqdn = pip_with_fqdn;
         pip_no_fqdn.dns_fqdn.clear();
         assert!(resolve_fqdns_for_pip(&pip_no_fqdn, None, &dns, &tm).is_empty());
+    }
+
+    #[test]
+    fn nat_rule_targeting_a_backend_pool_counts_its_members_and_port_range() {
+        let lb = serde_json::json!({
+            "frontendIPConfigurations": [
+                { "id": "/lb/fe", "properties": { "publicIPAddress": { "id": "/pip/nat" } } }
+            ],
+            "backendAddressPools": [{
+                "id": "/lb/pool1",
+                "properties": { "backendIPConfigurations": [{
+                    "id": "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/nic1/ipConfigurations/ip1"
+                }] }
+            }],
+            "inboundNatRules": [{ "properties": {
+                "frontendIPConfiguration": { "id": "/lb/fe" },
+                "backendAddressPool": { "id": "/lb/pool1" },
+                "protocol": "Tcp",
+                "frontendPortRangeStart": 50000,
+                "frontendPortRangeEnd": 50010
+            } }]
+        });
+        let mut map = HashMap::new();
+        index_load_balancer_frontends(&lb, &HashSet::new(), &HashSet::new(), &mut map);
+
+        let usage = &map["/lb/fe"];
+        assert!(usage.has_backend_target);
+        assert_eq!(usage.backend_nic_ids.len(), 1);
+        assert!(usage.inbound_ports.contains("TCP:50000-50010"));
     }
 
     #[test]
@@ -1405,7 +1259,6 @@ mod tests {
 
         let outbound = &map["/lb/fe-outbound"];
         assert!(!outbound.has_inbound_rule);
-        assert!(outbound.has_outbound_rule);
         assert!(outbound.backed_by_nva_firewall);
 
         let inbound = &map["/lb/fe-inbound"];

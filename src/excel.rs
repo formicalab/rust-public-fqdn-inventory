@@ -1,14 +1,12 @@
 //! Native Excel (`.xlsx`) workbook exporter with formatted Excel Tables and a Summary sheet.
 //!
-//! Produces a three-sheet workbook designed for both technical teams and non-technical reviewers:
-//! - **Public Exposure**: Native Excel Table with AutoFilter dropdowns, frozen header row,
-//!   color-coded `TLS Status` and certificate expiry cells, and readable column widths.
-//! - **Front Door Routing**: Detailed FQDN → Route / Rule Set → Origin mapping across all
-//!   Standard/Premium and active non-migrated Classic Front Doors, including default
-//!   `*.azurefd.net` domains, unrouted/orphan FQDNs, origin DNS resolution IPs, UTC timestamps,
-//!   composite active/disabled state and, for origins that are Application Gateways, the gateway
-//!   hop (listener, rule, backend pool, final backends).
-//! - **Summary**: High-level counts by endpoint kind, resource type, TLS status, and Front Door routing health.
+//! Produces a four-sheet workbook designed for both technical teams and non-technical reviewers:
+//! - **Public Exposure**: one row per exposure record, with colour-coded `TLS Status` and
+//!   certificate expiry cells.
+//! - **Front Door Routing**: FQDN → Route / Rule Set → Origin mapping (plus the Application
+//!   Gateway hop when the origin is a gateway).
+//! - **Ingress Destinations**: one row per distinct final destination of each Front Door FQDN.
+//! - **Summary**: counts by endpoint kind, resource type, TLS status and Front Door metrics.
 //!
 //! # Design notes
 //!
@@ -21,8 +19,6 @@
 //! - The workbook is built in memory (the default `rust_xlsxwriter` mode). The library's
 //!   constant-memory mode is not used: it needs an extra cargo feature and stores strings inline
 //!   instead of in the shared string table, which would change the produced file.
-//! - Statistics for the Summary sheet are gathered in one pass over each record slice
-//!   ([`ExposureSummary`], [`FrontDoorSummary`]) instead of one pass per metric.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -244,16 +240,8 @@ fn write_exposure_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> 
     // Status & expiry cell formats for quick visual scanning (built once, reused for every row).
     let status = StatusFormats::new();
     let fmt_int = Format::new().set_num_format("0");
-    let fmt_int_danger = Format::new()
-        .set_num_format("0")
-        .set_background_color(Color::RGB(0xFCE4D6))
-        .set_font_color(Color::RGB(0x9C0006))
-        .set_bold();
-    let fmt_int_warn = Format::new()
-        .set_num_format("0")
-        .set_background_color(Color::RGB(0xFFF2CC))
-        .set_font_color(Color::RGB(0x7F6000))
-        .set_bold();
+    let fmt_int_danger = status.danger.clone().set_num_format("0");
+    let fmt_int_warn = status.warn.clone().set_num_format("0");
 
     write_header_row(sheet, &EXPOSURE_COLUMNS)?;
 
@@ -317,7 +305,7 @@ fn write_exposure_sheet(workbook: &mut Workbook, records: &[ExposureRecord]) -> 
 /// - `State`: green when `Active`, grey for any `Disabled (...)` state;
 /// - `App Gateway Chain Status`: green for `Matched*`, grey for `Redirect*` or empty (origin is not
 ///   an Application Gateway), amber for every other outcome (`No Listener Match`,
-///   `Gateway Not Readable`, ...).
+///   `Gateway Details Unavailable`, ...).
 fn write_front_door_routing_sheet(
     workbook: &mut Workbook,
     fd_routes: &[FrontDoorRouteRecord],
@@ -401,31 +389,21 @@ impl<'a> ExposureSummary<'a> {
     /// Computes every exposure metric of the Summary sheet in one traversal of `records`.
     fn from_records(records: &'a [ExposureRecord]) -> Self {
         let mut summary = Self::default();
-        // Reused scratch buffer: the lower-cased resource type is only turned into an owned map key
-        // when the type has not been seen yet, so the (few) distinct types allocate, not every record.
-        let mut key = String::new();
 
         for r in records {
-            let is_fqdn = r.endpoint_kind == EndpointKind::Fqdn;
-            match r.endpoint_kind {
-                EndpointKind::Fqdn => summary.fqdn_count += 1,
-                EndpointKind::PublicIpFallback => summary.ip_fallback_count += 1,
-            }
-
-            key.clear();
-            key.push_str(&r.resource_type);
-            key.make_ascii_lowercase();
-            if !summary.by_resource_type.contains_key(key.as_str()) {
-                summary.by_resource_type.insert(key.clone(), (0, 0));
-            }
             let counts = summary
                 .by_resource_type
-                .get_mut(key.as_str())
-                .expect("key inserted above");
-            if is_fqdn {
-                counts.0 += 1;
-            } else {
-                counts.1 += 1;
+                .entry(r.resource_type.to_ascii_lowercase())
+                .or_default();
+            match r.endpoint_kind {
+                EndpointKind::Fqdn => {
+                    summary.fqdn_count += 1;
+                    counts.0 += 1;
+                }
+                EndpointKind::PublicIpFallback => {
+                    summary.ip_fallback_count += 1;
+                    counts.1 += 1;
+                }
             }
 
             let status = r
@@ -470,13 +448,11 @@ impl FrontDoorSummary {
         let mut default_fqdns = HashSet::new();
         let mut unresolved_origins = HashSet::new();
         let mut appgw_gateways = HashSet::new();
-        // Scratch buffer shared by all case-insensitive set insertions (see `insert_lowercase`).
-        let mut key = String::new();
 
         for r in routes {
-            insert_lowercase(&mut distinct_fqdns, &mut key, &r.fqdn);
+            distinct_fqdns.insert(r.fqdn.to_ascii_lowercase());
             if r.fqdn_type == "Default (*.azurefd.net)" {
-                insert_lowercase(&mut default_fqdns, &mut key, &r.fqdn);
+                default_fqdns.insert(r.fqdn.to_ascii_lowercase());
             }
             if r.state == "Active" {
                 summary.active_mappings += 1;
@@ -493,10 +469,10 @@ impl FrontDoorSummary {
             if r.origin_resolution_status.starts_with("Unresolved")
                 && let Some(origin) = &r.origin_fqdn
             {
-                insert_lowercase(&mut unresolved_origins, &mut key, origin);
+                unresolved_origins.insert(origin.to_ascii_lowercase());
             }
             if let Some(id) = &r.appgw.gateway_id {
-                insert_lowercase(&mut appgw_gateways, &mut key, id);
+                appgw_gateways.insert(id.to_ascii_lowercase());
             }
             if r.appgw.backend_pool.is_some() {
                 summary.appgw_chain_rows += 1;
@@ -508,17 +484,6 @@ impl FrontDoorSummary {
         summary.unresolved_origins = unresolved_origins.len();
         summary.appgw_gateways = appgw_gateways.len();
         summary
-    }
-}
-
-/// Inserts the ASCII-lower-cased `value` into `set`, using `scratch` as a reusable buffer so that
-/// values already present (the common case for repeated FQDNs) cause no allocation.
-fn insert_lowercase(set: &mut HashSet<String>, scratch: &mut String, value: &str) {
-    scratch.clear();
-    scratch.push_str(value);
-    scratch.make_ascii_lowercase();
-    if !set.contains(scratch.as_str()) {
-        set.insert(scratch.clone());
     }
 }
 
@@ -559,19 +524,18 @@ fn write_summary_sheet(
 
     sheet.write_string_with_format(2, 0, "Overview", &fmt_section)?;
     let overview_rows = [
-        ("Total Internet-Exposed Records", records.len()),
-        ("Resolved to FQDN", exposure.fqdn_count),
+        ("Total Internet-Exposed Records", [records.len()]),
+        ("Resolved to FQDN", [exposure.fqdn_count]),
         (
             "Public IP Fallback (No FQDN Found)",
-            exposure.ip_fallback_count,
+            [exposure.ip_fallback_count],
         ),
     ];
-    write_kv_table(
+    write_count_table(
         sheet,
         3,
         "OverviewTable",
-        "Metric",
-        "Count",
+        &["Metric", "Count"],
         &overview_rows,
         &fmt_count,
     )?;
@@ -582,17 +546,25 @@ fn write_summary_sheet(
     // occupies one (blank) data row, matching the range created by the table helpers below.
     let rtype_start = 3 + overview_rows.len() as u32 + 3;
     sheet.write_string_with_format(rtype_start - 1, 0, "By Resource Type", &fmt_section)?;
-    let mut rtype_rows: Vec<(String, usize, usize, usize)> = exposure
+    let mut rtype_rows: Vec<(String, [usize; 3])> = exposure
         .by_resource_type
         .into_iter()
-        .map(|(rtype, (fqdns, ips))| (rtype, fqdns, ips, fqdns + ips))
+        .map(|(rtype, (fqdns, ips))| (rtype, [fqdns, ips, fqdns + ips]))
         .collect();
-    rtype_rows.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.3.cmp(&a.3))
-            .then_with(|| a.0.cmp(&b.0))
+    // `[fqdns, ips, total]`: most FQDNs first, then most records, then by name.
+    rtype_rows.sort_by(|(a_name, a), (b_name, b)| {
+        b[0].cmp(&a[0])
+            .then_with(|| b[2].cmp(&a[2]))
+            .then_with(|| a_name.cmp(b_name))
     });
-    write_resource_type_table(sheet, rtype_start, &rtype_rows, &fmt_count)?;
+    write_count_table(
+        sheet,
+        rtype_start,
+        "ResourceTypeSummaryTable",
+        &["Resource Type", "FQDNs", "IP Only", "Total Records"],
+        &rtype_rows,
+        &fmt_count,
+    )?;
 
     // Section 3: By TLS / Reachability Status (most frequent first, ties alphabetical).
     let tls_start = rtype_start + rtype_rows.len().max(1) as u32 + 3;
@@ -602,14 +574,17 @@ fn write_summary_sheet(
         "By TLS / Reachability Status",
         &fmt_section,
     )?;
-    let mut tls_rows: Vec<(&str, usize)> = exposure.by_tls_status.into_iter().collect();
+    let mut tls_rows: Vec<(&str, [usize; 1])> = exposure
+        .by_tls_status
+        .into_iter()
+        .map(|(status, count)| (status, [count]))
+        .collect();
     tls_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    write_kv_table(
+    write_count_table(
         sheet,
         tls_start,
         "TlsSummaryTable",
-        "TLS Status",
-        "Records",
+        &["TLS Status", "Records"],
         &tls_rows,
         &fmt_count,
     )?;
@@ -620,23 +595,28 @@ fn write_summary_sheet(
 
     let fd = FrontDoorSummary::from_routes(fd_routes);
     let fd_summary_rows = [
-        ("Total Front Door Route / FQDN Rows", fd_routes.len()),
-        ("Distinct Front Door FQDNs", fd.distinct_fqdns),
-        ("Default (*.azurefd.net) FQDNs", fd.default_fqdns),
-        ("Active Route / Origin Mappings", fd.active_mappings),
-        ("Disabled Route / Origin Mappings", fd.disabled_mappings),
-        ("Origins Reached via Rule Set", fd.ruleset_mappings),
-        ("FQDNs / Routes Without Origin", fd.no_origin_rows),
-        ("Unresolved Origin Hostnames", fd.unresolved_origins),
-        ("Application Gateways Behind Front Door", fd.appgw_gateways),
-        ("Rows Extended to App Gateway Backends", fd.appgw_chain_rows),
+        ("Total Front Door Route / FQDN Rows", [fd_routes.len()]),
+        ("Distinct Front Door FQDNs", [fd.distinct_fqdns]),
+        ("Default (*.azurefd.net) FQDNs", [fd.default_fqdns]),
+        ("Active Route / Origin Mappings", [fd.active_mappings]),
+        ("Disabled Route / Origin Mappings", [fd.disabled_mappings]),
+        ("Origins Reached via Rule Set", [fd.ruleset_mappings]),
+        ("FQDNs / Routes Without Origin", [fd.no_origin_rows]),
+        ("Unresolved Origin Hostnames", [fd.unresolved_origins]),
+        (
+            "Application Gateways Behind Front Door",
+            [fd.appgw_gateways],
+        ),
+        (
+            "Rows Extended to App Gateway Backends",
+            [fd.appgw_chain_rows],
+        ),
     ];
-    write_kv_table(
+    write_count_table(
         sheet,
         fd_start,
         "FrontDoorSummaryTable",
-        "Front Door Metric",
-        "Count",
+        &["Front Door Metric", "Count"],
         &fd_summary_rows,
         &fmt_count,
     )?;
@@ -644,178 +624,66 @@ fn write_summary_sheet(
     Ok(())
 }
 
-/// Writes the four-column `By Resource Type` table (`Resource Type`, `FQDNs`, `IP Only`,
-/// `Total Records`) with its header at `header_row` and registers it as an Excel Table.
-///
-/// `rows` are `(resource_type, fqdn_records, ip_only_records, total)` tuples, already sorted.
-fn write_resource_type_table(
+/// Writes one Summary table (a label column followed by `N` count columns) with its header at
+/// `header_row`, and registers it as an Excel Table named `table_name` (unique per workbook).
+/// Counts are right-aligned with a thousands separator via `fmt_count`.
+fn write_count_table<L: AsRef<str>, const N: usize>(
     sheet: &mut Worksheet,
     header_row: u32,
-    rows: &[(String, usize, usize, usize)],
+    table_name: &str,
+    headers: &[&str],
+    rows: &[(L, [usize; N])],
     fmt_count: &Format,
 ) -> Result<()> {
-    let headers = ["Resource Type", "FQDNs", "IP Only", "Total Records"];
-    for (col, h) in headers.iter().enumerate() {
-        sheet.write_string(header_row, col as u16, *h)?;
+    for (i, (label, counts)) in rows.iter().enumerate() {
+        let row = header_row + 1 + i as u32;
+        sheet.write_string(row, 0, label.as_ref())?;
+        for (col, count) in counts.iter().enumerate() {
+            sheet.write_number_with_format(row, col as u16 + 1, *count as f64, fmt_count)?;
+        }
     }
 
-    for (i, (rtype, fqdns, ips, total)) in rows.iter().enumerate() {
-        let r = header_row + 1 + i as u32;
-        sheet.write_string(r, 0, rtype)?;
-        sheet.write_number_with_format(r, 1, *fqdns as f64, fmt_count)?;
-        sheet.write_number_with_format(r, 2, *ips as f64, fmt_count)?;
-        sheet.write_number_with_format(r, 3, *total as f64, fmt_count)?;
-    }
-
-    let last_row = header_row + rows.len().max(1) as u32;
-    let table_cols: Vec<TableColumn> = headers
+    // `add_table` writes the header cells itself.
+    let columns: Vec<TableColumn> = headers
         .iter()
         .map(|h| TableColumn::new().set_header(*h))
         .collect();
     let table = Table::new()
-        .set_name("ResourceTypeSummaryTable")
-        .set_style(TableStyle::Medium2)
-        .set_header_row(true)
-        .set_autofilter(true)
-        .set_columns(&table_cols);
-    sheet.add_table(header_row, 0, last_row, 3, &table)?;
-    Ok(())
-}
-
-/// Writes a two-column label/count table (`col0`, `col1` headers) with its header at `header_row`
-/// and registers it as an Excel Table named `table_name` (names must be unique per workbook).
-/// Counts are right-aligned with a thousands separator via `fmt_count`.
-fn write_kv_table(
-    sheet: &mut Worksheet,
-    header_row: u32,
-    table_name: &str,
-    col0: &str,
-    col1: &str,
-    rows: &[(&str, usize)],
-    fmt_count: &Format,
-) -> Result<()> {
-    sheet.write_string(header_row, 0, col0)?;
-    sheet.write_string(header_row, 1, col1)?;
-
-    for (i, (label, count)) in rows.iter().enumerate() {
-        let r = header_row + 1 + i as u32;
-        sheet.write_string(r, 0, *label)?;
-        sheet.write_number_with_format(r, 1, *count as f64, fmt_count)?;
-    }
-
-    let last_row = header_row + rows.len().max(1) as u32;
-    let table = Table::new()
         .set_name(table_name)
         .set_style(TableStyle::Medium2)
-        .set_columns(&[
-            TableColumn::new().set_header(col0),
-            TableColumn::new().set_header(col1),
-        ]);
-    sheet.add_table(header_row, 0, last_row, 1, &table)?;
+        .set_columns(&columns);
+    let last_row = header_row + rows.len().max(1) as u32;
+    sheet.add_table(header_row, 0, last_row, N as u16, &table)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{AppGwChain, ExposureCategory, TlsProbeResult};
+    use crate::model::test_support::{exposure_record, front_door_row};
+    use crate::model::{ExposureCategory, TlsProbeResult};
 
     #[test]
     fn writes_valid_excel_workbook_with_tables() {
         let tmp = std::env::temp_dir().join("rust-public-fqdn-inventory-test.xlsx");
         let rec = ExposureRecord {
-            endpoint: "app.contoso.com".to_owned(),
-            endpoint_kind: EndpointKind::Fqdn,
-            fqdn: Some("app.contoso.com".to_owned()),
-            fqdn_source: Some("front_door_custom_domain".to_owned()),
-            public_ip: None,
-            port: Some("443".to_owned()),
             category: ExposureCategory::FrontDoor,
-            tenant_id: None,
-            subscription_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-            subscription_name: Some("Prod Sub".to_owned()),
-            resource_group: "rg-prod".to_owned(),
-            resource_type: "Microsoft.Cdn/profiles".to_owned(),
-            resource_kind: "Microsoft.Cdn/profiles (Premium_AzureFrontDoor)".to_owned(),
-            resource_name: "afd-prod".to_owned(),
-            resource_id:
-                "/subscriptions/1/resourceGroups/rg-prod/providers/Microsoft.Cdn/profiles/afd-prod"
-                    .to_owned(),
-            location: Some("global".to_owned()),
-            details: None,
-            backed_by_nva_firewall: false,
             tls: Some(TlsProbeResult {
                 status: "Valid".to_owned(),
-                tls_version: Some("TLS 1.3".to_owned()),
-                details: None,
-                cert_subject: Some("CN=app.contoso.com".to_owned()),
-                cert_issuer: Some("CN=DigiCert, O=DigiCert Inc".to_owned()),
-                cert_not_after: Some("2027-06-01T00:00:00Z".to_owned()),
                 cert_days_to_expiry: Some(165),
                 cert_chain_length: Some(3),
-                cert_chain_issuers: Some("CN=DigiCert | CN=Root".to_owned()),
-                cert_chain_expirations: Some(
-                    "2027-06-01T00:00:00Z | 2038-01-15T12:00:00Z".to_owned(),
-                ),
-                cert_chain_min_not_after: Some("2027-06-01T00:00:00Z".to_owned()),
-                resolved_ips: Vec::new(),
-                cert_dns_names: Vec::new(),
+                ..Default::default()
             }),
+            ..exposure_record()
         };
 
-        let fd_rows = vec![
+        let fd_rows = [
+            front_door_row(),
             FrontDoorRouteRecord {
-                subscription_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-                subscription_name: Some("Prod Sub".to_owned()),
-                resource_group: "rg-prod".to_owned(),
-                front_door_name: "afd-prod".to_owned(),
-                sku: "Premium_AzureFrontDoor".to_owned(),
-                endpoint_name: Some("ep-prod".to_owned()),
-                fqdn: "app.contoso.com".to_owned(),
-                fqdn_type: "Custom Domain".to_owned(),
-                patterns: "/*".to_owned(),
-                accepted_protocols: "HTTPS".to_owned(),
-                route: "default".to_owned(),
-                origin_routing: "Changed by RuleSet 'rsApi' (rule: toBackend)".to_owned(),
-                rule_condition: Some("UrlPath BeginsWith '/api'".to_owned()),
-                origin_group: Some("og-api".to_owned()),
-                origin_path: Some("/v1".to_owned()),
-                origin_fqdn: Some("api.contoso.internal".to_owned()),
-                origin_host_header: Some("api.contoso.com".to_owned()),
-                origin_ip: None,
-                origin_resolution_status:
-                    "Unresolved (NXDOMAIN) [Private Link (Approved, westeurope)]".to_owned(),
-                resolved_at_utc: Some("2026-12-17T14:00:00Z".to_owned()),
-                state: "Active".to_owned(),
-                raw_origin_target: None,
-                private_link_note: None,
-                appgw: AppGwChain::default(),
-            },
-            FrontDoorRouteRecord {
-                subscription_id: "00000000-0000-0000-0000-000000000001".to_owned(),
-                subscription_name: Some("Prod Sub".to_owned()),
-                resource_group: "rg-prod".to_owned(),
-                front_door_name: "afd-prod".to_owned(),
-                sku: "Premium_AzureFrontDoor".to_owned(),
-                endpoint_name: Some("ep-prod".to_owned()),
-                fqdn: "ep-prod-xyz.z01.azurefd.net".to_owned(),
-                fqdn_type: "Default (*.azurefd.net)".to_owned(),
-                patterns: "-".to_owned(),
-                accepted_protocols: "-".to_owned(),
                 route: "-".to_owned(),
-                origin_routing: "Default Domain Unlinked".to_owned(),
-                rule_condition: None,
-                origin_group: None,
-                origin_path: None,
-                origin_fqdn: None,
-                origin_host_header: None,
-                origin_ip: None,
-                origin_resolution_status: "No Origin (linkToDefaultDomain=Disabled)".to_owned(),
-                resolved_at_utc: None,
                 state: "Disabled (No Route)".to_owned(),
-                raw_origin_target: None,
-                private_link_note: None,
-                appgw: AppGwChain::default(),
+                origin_resolution_status: "No Origin (linkToDefaultDomain=Disabled)".to_owned(),
+                ..front_door_row()
             },
         ];
 
@@ -825,33 +693,14 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    /// Minimal Front Door row for summary tests; callers override the fields under test.
+    /// Front Door row for summary tests; callers override the fields under test.
     fn fd_row(fqdn: &str, fqdn_type: &str, state: &str, status: &str) -> FrontDoorRouteRecord {
         FrontDoorRouteRecord {
-            subscription_id: "s".to_owned(),
-            subscription_name: None,
-            resource_group: "rg".to_owned(),
-            front_door_name: "afd".to_owned(),
-            sku: "Premium_AzureFrontDoor".to_owned(),
-            endpoint_name: None,
             fqdn: fqdn.to_owned(),
             fqdn_type: fqdn_type.to_owned(),
-            patterns: "/*".to_owned(),
-            accepted_protocols: "HTTPS".to_owned(),
-            route: "r".to_owned(),
-            origin_routing: "Default (Route)".to_owned(),
-            rule_condition: None,
-            origin_group: None,
-            origin_path: None,
-            origin_fqdn: None,
-            origin_host_header: None,
-            origin_ip: None,
-            origin_resolution_status: status.to_owned(),
-            resolved_at_utc: None,
             state: state.to_owned(),
-            raw_origin_target: None,
-            private_link_note: None,
-            appgw: AppGwChain::default(),
+            origin_resolution_status: status.to_owned(),
+            ..front_door_row()
         }
     }
 
@@ -908,27 +757,7 @@ mod tests {
 
     #[test]
     fn exposure_summary_merges_resource_types_case_insensitively() {
-        let base = ExposureRecord {
-            endpoint: "x".to_owned(),
-            endpoint_kind: EndpointKind::Fqdn,
-            fqdn: None,
-            fqdn_source: None,
-            public_ip: None,
-            port: None,
-            category: ExposureCategory::DirectPublicIp,
-            tenant_id: None,
-            subscription_id: "s".to_owned(),
-            subscription_name: None,
-            resource_group: "rg".to_owned(),
-            resource_type: "Microsoft.Network/publicIPAddresses".to_owned(),
-            resource_kind: "k".to_owned(),
-            resource_name: "n".to_owned(),
-            resource_id: "id".to_owned(),
-            location: None,
-            details: None,
-            backed_by_nva_firewall: false,
-            tls: None,
-        };
+        let base = exposure_record();
         let mut lower_ip_only = base.clone();
         lower_ip_only.resource_type = "microsoft.network/publicipaddresses".to_owned();
         lower_ip_only.endpoint_kind = EndpointKind::PublicIpFallback;
