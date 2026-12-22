@@ -19,14 +19,15 @@
 //! 3. **Azure public IP space**: the `AzureCloud` service tag (one ARM call) tells an Azure IP that
 //!    is *not* in this inventory (another tenant / subscription / service) from a non-Azure one.
 //! 4. **Reverse DNS (PTR)** of the remaining public IPs, to recognise well-known clouds
-//!    (`*.cloudfront.net` / `*.amazonaws.com` -> AWS, ...). Anything else is `External (non-Azure)`,
-//!    which in practice is on-premises or a provider without a recognisable PTR.
+//!    (`*.cloudfront.net` / `*.amazonaws.com` -> AWS, ...), asked to public resolvers first. Anything
+//!    else is `External (non-Azure)`, which in practice is on-premises or a provider without a
+//!    recognisable PTR.
 //!
 //! The module also builds the per-FQDN `Ingress Destinations` summary (one row per distinct
 //! destination of an FQDN) from the classified rows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -53,9 +54,9 @@ const PRIVATE_IP_CHUNK: usize = 150;
 /// Concurrent Resource Graph jobs; the shared ARM semaphore bounds the real request rate, this
 /// only bounds spawned tasks.
 const MAX_PARALLEL_JOBS: usize = 32;
-/// Concurrent reverse lookups. Most addresses of non-Azure providers have no PTR record and the
-/// resolver can take seconds to say so, so this is much higher than [`MAX_PARALLEL_JOBS`]; the
-/// DNS pacer (`--dns-qps`) still bounds the queries on the wire.
+/// Concurrent reverse lookups. Most addresses of non-Azure providers have no PTR record and a
+/// lookup can take seconds, so this is much higher than [`MAX_PARALLEL_JOBS`]; the DNS pacer
+/// (`--dns-qps`) still bounds the queries on the wire.
 const MAX_PARALLEL_REVERSE: usize = 128;
 /// Region used to read the (global) `AzureCloud` service tag; any valid region returns it.
 const SERVICE_TAG_REGION: &str = "westeurope";
@@ -487,7 +488,7 @@ pub async fn classify_destinations(
     }
     let ptr_jobs = needs_ptr.iter().map(|&ip| {
         let dns = Arc::clone(dns);
-        async move { (ip, dns.reverse_lookup(IpAddr::V4(ip)).await) }
+        async move { (ip, dns.reverse_lookup(ip).await) }
     });
     let (private_owners, ptr_results) = tokio::join!(
         fetch_private_ip_owners(ctx, &private_ips),

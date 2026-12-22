@@ -5,7 +5,8 @@
 //! Design points:
 //! - Work runs through a bounded pool ([`run_bounded`]); identical targets are probed once.
 //! - DNS is paced by [`DnsPacer`] (`--dns-qps`) to stay under router rate limits. Primary lookups
-//!   ask the OS resolver for `A` records only, so one lookup is normally one wire query.
+//!   ask the OS resolver for `A` records only, so one lookup is normally one wire query. Reverse
+//!   lookups ask the public resolvers directly (see [`RunDns::reverse_lookup`]).
 //! - [`CapturingCertVerifier`] records the real WebPKI verdict but lets the handshake finish, so
 //!   broken certificate chains can still be reported.
 //!
@@ -70,6 +71,11 @@ const PUBLIC_DNS_SERVERS: [SocketAddr; 2] = [
 const QTYPE_A: u16 = 1;
 /// DNS record type `AAAA` (RFC 3596).
 const QTYPE_AAAA: u16 = 28;
+/// DNS record type `PTR` (RFC 1035).
+const QTYPE_PTR: u16 = 12;
+/// Time allowed for one OS reverse lookup (the fallback); it routinely takes well over
+/// [`DNS_LOOKUP_TIMEOUT`].
+const OS_REVERSE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Rolling transaction-id counter for raw DNS queries (wraps naturally at `u16::MAX`).
 /// Responses are matched on id, and every query uses its own connected socket, so collisions
@@ -190,16 +196,30 @@ impl RunDns {
         }
     }
 
-    /// Reverse-resolves `ip` (PTR) through the OS resolver and returns the lowercase host name, or
-    /// `None` when the address has no PTR record (or the lookup failed or timed out). A missing
-    /// PTR is normal, so there is no retry.
+    /// Reverse-resolves `ip`: its lowercase PTR host name, or `None` when it has none.
     ///
-    /// Used to recognise where a backend lives (e.g. `*.amazonaws.com` reveals AWS). It takes a
-    /// pacer slot but is not cached: the caller asks for each address once.
-    pub async fn reverse_lookup(&self, ip: IpAddr) -> Option<String> {
+    /// The [`PUBLIC_DNS_SERVERS`] are asked first. A direct query tells "no record" apart from a
+    /// lost or slow answer, which the OS resolver does not do within a short timeout, so the
+    /// latter can be retried instead of being mistaken for a missing record. It also spares a
+    /// local resolver that rate-limits. The OS resolver is the fallback when neither server can
+    /// be reached (e.g. UDP 53 blocked). Not cached: the caller asks for each address once.
+    pub async fn reverse_lookup(&self, ip: Ipv4Addr) -> Option<String> {
+        let [a, b, c, d] = ip.octets();
+        let name = format!("{d}.{c}.{b}.{a}.in-addr.arpa");
+        for backoff in [Duration::ZERO, DNS_RETRY_BACKOFFS[0]] {
+            tokio::time::sleep(backoff).await;
+            for server in PUBLIC_DNS_SERVERS {
+                match query_public_dns(&name, server, QTYPE_PTR, &self.normal).await {
+                    DnsPacketResult::Pointer(host) => return host,
+                    DnsPacketResult::NxDomain => return None,
+                    DnsPacketResult::Addresses(_) | DnsPacketResult::TransientError => {}
+                }
+            }
+        }
+
         self.normal.acquire_slot().await;
-        let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip));
-        match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup).await {
+        let lookup = tokio::task::spawn_blocking(move || dns_lookup::lookup_addr(&ip.into()));
+        match tokio::time::timeout(OS_REVERSE_TIMEOUT, lookup).await {
             Ok(Ok(Ok(name))) => normalize_fqdn(&name),
             _ => None,
         }
@@ -1216,7 +1236,7 @@ async fn resolve_via_public_udp_dns(host: &str, pacer: &DnsPacer) -> PublicDnsOu
             let settled = match &a {
                 DnsPacketResult::Addresses(list) => !list.is_empty(),
                 DnsPacketResult::NxDomain => true,
-                DnsPacketResult::TransientError => false,
+                DnsPacketResult::TransientError | DnsPacketResult::Pointer(_) => false,
             };
             let aaaa = if settled {
                 DnsPacketResult::TransientError // not asked
@@ -1236,7 +1256,8 @@ async fn resolve_via_public_udp_dns(host: &str, pacer: &DnsPacer) -> PublicDnsOu
     PublicDnsOutcome::Unavailable
 }
 
-/// Sends one UDP query (`qtype` = [`QTYPE_A`] or [`QTYPE_AAAA`]) to `server` and parses the reply.
+/// Sends one UDP query (`qtype` = [`QTYPE_A`], [`QTYPE_AAAA`] or [`QTYPE_PTR`]) to `server` and
+/// parses the reply.
 ///
 /// Each query uses a fresh socket connected to `server`, so the kernel drops datagrams from any
 /// other source, and the transaction id is additionally checked while parsing. Every failure mode
@@ -1302,13 +1323,14 @@ enum DnsPacketResult {
     /// RCODE 0; the addresses of the requested type found in the answer section (may be empty
     /// for NODATA).
     Addresses(Vec<IpAddr>),
-    /// RCODE 3 (name does not exist).
+    /// RCODE 0 to a `PTR` query; the first host name in the answer section, if any.
+    Pointer(Option<String>),
     NxDomain,
     /// Anything unusable: short/mismatched/truncated packet, other RCODE, or I/O failure.
     TransientError,
 }
 
-/// Encodes a recursive IN A or AAAA query packet for `host`.
+/// Encodes a recursive IN query packet for `host`.
 ///
 /// Wire format (RFC 1035 section 4.1): a 12-byte header (id, flags with only RD set, QDCOUNT=1,
 /// all other counts 0), then the QNAME as length-prefixed labels ended by a zero byte, then
@@ -1339,7 +1361,8 @@ fn build_dns_query(tx_id: u16, host: &str, qtype: u16) -> Option<Vec<u8>> {
     Some(pkt)
 }
 
-/// Parses an RFC 1035 DNS reply and extracts the addresses of type `qtype` from its answer section.
+/// Parses an RFC 1035 DNS reply and extracts the records of type `qtype` from its answer section:
+/// addresses for `A` / `AAAA`, the host name for `PTR`.
 ///
 /// Rejects (as `TransientError`) packets that are too short, have a mismatched transaction id,
 /// are not responses, have the TC (truncated) bit set, carry an RCODE other than 0/3, or whose
@@ -1383,6 +1406,7 @@ fn parse_dns_response(buf: &[u8], expected_tx_id: u16, qtype: u16) -> DnsPacketR
     // Each answer record: NAME, TYPE(2), CLASS(2), TTL(4), RDLENGTH(2), RDATA. After the name
     // the fixed part is 10 bytes, so TYPE/CLASS sit at +0/+2 and RDLENGTH at +8.
     let mut ips = Vec::new();
+    let mut pointer = None;
     for _ in 0..ancount {
         let Some(next) = skip_dns_name(buf, offset) else {
             return DnsPacketResult::TransientError;
@@ -1404,13 +1428,39 @@ fn parse_dns_response(buf: &[u8], expected_tx_id: u16, qtype: u16) -> DnsPacketR
                 (QTYPE_AAAA, data) if let Ok(octets) = <[u8; 16]>::try_from(data) => {
                     ips.push(Ipv6Addr::from(octets).into());
                 }
+                (QTYPE_PTR, _) if pointer.is_none() => {
+                    pointer = read_dns_name(buf, rdata_start).and_then(|n| normalize_fqdn(&n));
+                }
                 _ => {}
             }
         }
         offset = rdata_end;
     }
 
-    DnsPacketResult::Addresses(ips)
+    if qtype == QTYPE_PTR {
+        DnsPacketResult::Pointer(pointer)
+    } else {
+        DnsPacketResult::Addresses(ips)
+    }
+}
+
+/// Decodes the (possibly compressed) domain name starting at `offset` into dot-separated labels;
+/// `None` if it is malformed, runs off the buffer or loops (the step cap bounds that).
+fn read_dns_name(buf: &[u8], mut offset: usize) -> Option<String> {
+    let mut labels: Vec<&[u8]> = Vec::new();
+    for _ in 0..128 {
+        let len = usize::from(*buf.get(offset)?);
+        match len & 0xC0 {
+            0 if len == 0 => return String::from_utf8(labels.join(&b'.')).ok(),
+            0 => {
+                labels.push(buf.get(offset + 1..offset + 1 + len)?);
+                offset += 1 + len;
+            }
+            0xC0 => offset = ((len & 0x3F) << 8) | usize::from(*buf.get(offset + 1)?),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Returns the offset just past the (possibly compressed) domain name starting at `offset`, or
@@ -1910,6 +1960,27 @@ mod tests {
         assert_eq!(
             parse_dns_response(&nx, 0x1234, 1),
             DnsPacketResult::NxDomain
+        );
+    }
+
+    #[test]
+    fn parses_ptr_answers_through_compression_and_cname_delegation() {
+        let mut reply = build_dns_query(7, "7.100.51.198.in-addr.arpa", 12).unwrap();
+        reply[2..4].copy_from_slice(&[0x81, 0x80]);
+        reply[7] = 2; // A CNAME (RFC 2317 delegation) followed by the PTR.
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0x0c]);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 12, 0, 1, 0, 0, 0, 60, 0, 13]);
+        reply.extend_from_slice(b"\x04Edge\x07contoso");
+        reply.push(0);
+        assert_eq!(
+            parse_dns_response(&reply, 7, 12),
+            DnsPacketResult::Pointer(Some("edge.contoso".to_owned()))
+        );
+
+        reply[7] = 0; // NOERROR without a record: the address has no name.
+        assert_eq!(
+            parse_dns_response(&reply, 7, 12),
+            DnsPacketResult::Pointer(None)
         );
     }
 
