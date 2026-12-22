@@ -45,7 +45,9 @@ pub struct Args {
 
     /// Maximum DNS lookups per second, shared by TLS, Front Door origin, backend and reverse
     /// lookups (forward lookups ask for IPv4 `A` records first)
-    #[arg(long, default_value = "150")]
+    // Home routers commonly cap each client at 150 queries/s (e.g. `unbound`'s `ip-ratelimit`)
+    // and silently drop the excess; 120 leaves room for resolver retries and other traffic.
+    #[arg(long, default_value = "120")]
     pub dns_qps: NonZeroUsize,
 
     /// Timeout in milliseconds for each probe (TCP connect, plus TLS handshake on TLS ports)
